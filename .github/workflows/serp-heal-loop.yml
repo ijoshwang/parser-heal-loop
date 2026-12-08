@@ -1,0 +1,49 @@
+name: 3am SERP Parser Self-Healing Loop
+
+on:
+  schedule:
+    - cron: "15 3 * * *"
+  workflow_dispatch:
+    inputs:
+      fixture:
+        description: "Fixture HTML snapshot to inspect"
+        required: true
+        default: "fixtures/google-v2-dom-drift.html"
+      mode:
+        description: "Actor backend (replay | codex | claude)"
+        required: true
+        default: "replay"
+      open_pr:
+        description: "Open a reviewable GitHub PR when verified"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  heal:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile || pnpm install
+      - name: Run self-healing loop
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ARGS="--fixture ${{ inputs.fixture || 'fixtures/google-v2-dom-drift.html' }} --mode ${{ inputs.mode || 'replay' }} --ignore-dedup"
+          if [ "${{ inputs.open_pr }}" = "true" ]; then
+            ARGS="$ARGS --open-pr"
+          fi
+          pnpm loop:run -- $ARGS

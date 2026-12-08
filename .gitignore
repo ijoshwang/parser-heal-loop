@@ -1,0 +1,6 @@
+node_modules/
+dist/
+.pnpm-store/
+.serp-heal-worktrees/
+runs/*.local.jsonl
+.DS_Store

@@ -1,0 +1,51 @@
+{
+  "engine": "google",
+  "query": "serp api latency benchmarks",
+  "organic_results": [
+    {
+      "position": 1,
+      "title": "Real-Time SERP API Latency Benchmarks (2026)",
+      "link": "https://www.searchapi.io/blog/serp-latency-study",
+      "domain": "searchapi.io",
+      "snippet": "P50 and P95 response times across Google Search, Maps, and Shopping endpoints under 1,000 RPS concurrency."
+    },
+    {
+      "position": 2,
+      "title": "Independent SERP Provider Speed & Reliability Comparison",
+      "link": "https://benchmarks.example.dev/serp-2026",
+      "domain": "benchmarks.example.dev",
+      "snippet": "Comparing structured JSON extraction fill rates, HTTP 200 silent failure rates, and global proxy latency across top providers."
+    },
+    {
+      "position": 3,
+      "title": "Detecting Silent DOM Drift in High-Volume Web Scrapers",
+      "link": "https://engineering.example.org/html-parser-drift",
+      "domain": "engineering.example.org",
+      "snippet": "Why HTTP 200 status codes miss broken CSS selectors and how rolling field-coverage contracts catch parser regressions early."
+    },
+    {
+      "position": 4,
+      "title": "Schema-First Extraction Contracts with Zod and Cheerio",
+      "link": "https://docs.example.net/zod-extraction-contracts",
+      "domain": "docs.example.net",
+      "snippet": "Enforcing strict runtime JSON contracts and historical fixture tests before deploying parser changes to production."
+    }
+  ],
+  "ai_overview": {
+    "summary": "Real-time SERP APIs typically deliver median response latencies between 0.9s and 2.5s depending on geo-targeting, proxy routing, and dynamic module parsing.",
+    "citations": [
+      {
+        "title": "SearchApi Google Search Docs",
+        "link": "https://www.searchapi.io/docs/google"
+      },
+      {
+        "title": "2026 SERP Latency Report",
+        "link": "https://benchmarks.example.dev/serp-2026"
+      }
+    ]
+  },
+  "pagination": {
+    "current_page": 1,
+    "next_url": "https://www.google.com/search?q=serp+api+latency+benchmarks&start=10"
+  }
+}
