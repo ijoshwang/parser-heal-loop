@@ -19,12 +19,12 @@ export interface GoogleSerpSelectors {
 
 export const GOOGLE_SERP_SELECTORS: GoogleSerpSelectors = {
   queryInput: ['input[name="q"]', 'textarea[name="q"]'],
-  organicCard: ["div.MjjYud"],
-  organicLink: ["div.yuRUbf > a[href]", "a.zReHs[href]"],
-  organicTitle: ["h3.LC20lb"],
-  organicSnippet: ["div.VwiC3b"],
-  aiOverviewRoot: ["section.ai-overview-v1"],
-  aiOverviewSummary: ["div.ai-overview-summary"],
-  aiOverviewCitation: ["a.ai-citation-link[href]"],
-  paginationNext: ["a#pnnext[href]"],
+  organicCard: ["div.MjjYud", 'article[data-serp-card="organic-v2"]'],
+  organicLink: ["div.yuRUbf > a[href]", "a.zReHs[href]", "a[data-outbound-link][href]"],
+  organicTitle: ["h3.LC20lb", 'h3[data-role="result-title"]'],
+  organicSnippet: ["div.VwiC3b", 'p[data-role="result-snippet"]'],
+  aiOverviewRoot: ["section.ai-overview-v1", 'div[data-module="ai-overview-v2"]'],
+  aiOverviewSummary: ["div.ai-overview-summary", 'p[data-role="ai-summary"]'],
+  aiOverviewCitation: ["a.ai-citation-link[href]", 'a[data-role="ai-source-link"][href]'],
+  paginationNext: ["a#pnnext[href]", 'a[data-nav="next-page"][href]'],
 };

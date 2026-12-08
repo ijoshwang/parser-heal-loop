@@ -45,10 +45,23 @@ export function unwrapOutboundUrl(rawHref: string): string {
   if (!trimmed) {
     return "";
   }
-  if (trimmed.startsWith("/")) {
-    return `https://www.google.com${trimmed}`;
+
+  const normalized = trimmed.startsWith("/") ? `https://www.google.com${trimmed}` : trimmed;
+  try {
+    const parsed = new URL(normalized);
+    if (/(^|\.)google\.com$/i.test(parsed.hostname) && parsed.pathname === "/url") {
+      const target = parsed.searchParams.get("q") ?? parsed.searchParams.get("url");
+      if (target) {
+        const targetUrl = new URL(target);
+        if (targetUrl.protocol === "http:" || targetUrl.protocol === "https:") {
+          return targetUrl.toString();
+        }
+      }
+    }
+    return parsed.toString();
+  } catch {
+    return normalized;
   }
-  return trimmed;
 }
 
 function extractDomain(url: string): string {
