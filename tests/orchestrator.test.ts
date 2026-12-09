@@ -66,7 +66,15 @@ function withTempRunDir(fn: (tmpDir: string, ledgerPath: string) => void): void 
 function withCommittedRepoCopy(fn: (tmpRepo: string) => void): void {
   const tmpRepo = mkdtempSync(path.join(os.tmpdir(), "parser-repair-repo-"));
   try {
-    for (const rel of ["src", "tests", "fixtures", "evals", "package.json", "tsconfig.json"]) {
+    for (const rel of [
+      "src",
+      "tests",
+      "fixtures",
+      "evals",
+      ".agents",
+      "package.json",
+      "tsconfig.json",
+    ]) {
       const src = path.join(REPO_ROOT, rel);
       if (existsSync(src)) {
         cpSync(src, path.join(tmpRepo, rel), { recursive: true });

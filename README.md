@@ -55,6 +55,19 @@ Pass `--open-pr` to push the verified branch and open a **Draft PR** via `gh pr 
 
 See [PR #2](https://github.com/ijoshwang/parser-heal-loop/pull/2) for a live Draft PR generated end-to-end by `codex` (isolated **Repair Agent**, exact **Deterministic Verification**, static diff pre-check, and fresh-context LLM **Patch Judge**).
 
+## Reviewable PR Bodies
+
+The parent runner reads the first Markdown template in the repository-local
+[PR skill](.agents/skills/pr/SKILL.md) for every Candidate Patch report. It fills
+**Summary**, **Evidence**, and **Merge Danger** from the actual diff and recorded
+verification results, with detailed checks and usage in collapsible sections.
+This uses the same body for `report.md`, `--print-pr`, and Draft PR publication,
+without another model call. The skill stays outside the Repair Agent workspace.
+
+Edit the skill's template to change the report layout. Preserve its three named
+slots; invalid templates stop handoff with a diagnostic. Skipped checks, missing
+expected outputs, unknown costs, and unavailable retry history remain explicit.
+
 ## Promoting Human-Reviewed Eval Cases
 
 When a human reviewer refines a patch for a new edge case, promote that **SERP Snapshot** into `evals/promoted/` in two explicit steps:
