@@ -34,13 +34,17 @@ See an [example generated PR](https://github.com/ijoshwang/parser-heal-loop/pull
 
 ```mermaid
 flowchart TD
-    A[HTML snapshot] --> B[Triage]
-    B -->|Layout Drift| C[Repair Agent]
-    B -->|Healthy or non-parser issue| D[Stop]
-    C --> E[Tests and patch review]
-    E -->|Pass| F[Report and optional Draft PR]
-    E -->|Fail, retries left| C
-    E -->|Limit reached| D
+    A["1. SERP Snapshot"] --> B{"2. Zero-LLM Triage"}
+    B -->|"healthy"| H["Exit ($0.00)"]
+    B -->|"blocked / unsupported / unknown"| E1["Fail-Closed Escalation ($0.00)"]
+    B -->|"drift"| C["3. Repair Agent (Staged Workspace)"]
+    C --> D{"4. Scope + Deterministic Verification"}
+    D -->|"fail"| R{"Retries & Budget Left?"}
+    D -->|"pass"| J{"5. Static Check + Patch Judge"}
+    J -->|"fail"| R
+    R -->|"yes"| C
+    R -->|"no"| E2["Persist Run Artifact + Escalation"]
+    J -->|"pass"| P["6. Persist Run Artifact + Optional Draft PR"]
 ```
 
 TypeScript coordinates the loop; Cheerio parses HTML and Zod checks the output schema. The Repair Agent works in a separate workspace, and only parser changes are accepted.
