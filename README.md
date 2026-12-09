@@ -7,14 +7,13 @@ When an upstream webpage changes its layout overnight, HTTP requests still retur
 ## How It Works
 
 ```mermaid
-flowchart LR
-    M["Monitor"] --> T{"Triage"}
-    T -->|"Healthy"| OK["Exit"]
-    T -->|"Upstream block"| OPS["Escalate to ops"]
-    T -->|"Layout drift"| R["Repair and Verify"]
-    R -->|"Passed"| PR["Human Review"]
-    R -->|"Failed"| ESC["Escalate with diagnostics"]
-    PR -->|"Feedback promoted"| M
+flowchart TD
+    S1["1. Trigger"] --> S2{"2. Triage"}
+    S2 -->|"Healthy"| OK["Exit"]
+    S2 -->|"Upstream block"| OPS["Escalate to ops"]
+    S2 -->|"Layout drift"| S3{"3. Repair and Verify"}
+    S3 -->|"Failed"| ESC["Escalate with diagnostics"]
+    S3 -->|"Passed"| S4["4. Human Review"]
 ```
 
 1. **Trigger:** Runs on a schedule, on a coverage alert, or manually from the command line.
