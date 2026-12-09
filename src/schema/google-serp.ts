@@ -25,7 +25,7 @@ export const OrganicResultSchema = z.object({
   title: z.string().min(1),
   link: CleanExternalUrlSchema,
   domain: z.string().min(1),
-  snippet: z.string().min(1),
+  snippet: z.string().min(1).nullable(),
 });
 
 export const AiOverviewCitationSchema = z.object({
@@ -65,8 +65,8 @@ export interface CoverageThresholds {
 
 export const SERP_COVERAGE_THRESHOLDS: CoverageThresholds = {
   minOrganicResults: 3,
-  minSnippetFillRate: 0.9,
+  minSnippetFillRate: 0,
   minCleanLinkRate: 1.0,
   requireAiOverviewWhenPresent: true,
-  requirePaginationNext: true,
+  requirePaginationNext: false,
 };

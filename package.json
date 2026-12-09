@@ -2,12 +2,14 @@
   "name": "parser-heal-loop",
   "version": "0.1.0",
   "private": true,
-  "description": "Autonomous HTML parser self-healing loop with zero-LLM circuit breakers, write-scope tamper guard, hold-out regression fixtures, and fresh-context diff auditing.",
+  "description": "Bounded HTML parser repair workflow with zero-LLM 5-way triage, staged workspace isolation, exact deterministic verification, and fresh-context patch review.",
   "type": "module",
   "scripts": {
+    "lint": "biome check src tests",
+    "format": "biome check --write src tests",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "check": "tsc --noEmit && vitest run",
+    "check": "biome check src tests && tsc --noEmit && vitest run",
     "loop:run": "tsx src/loop/cli.ts",
     "loop:replay": "tsx src/loop/cli.ts --suite replay",
     "eval:promote": "tsx src/loop/promote-eval.ts"
@@ -17,6 +19,7 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@biomejs/biome": "2.6.10",
     "@types/node": "^26.6.11",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",

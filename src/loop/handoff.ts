@@ -1,36 +1,49 @@
 import { execFileSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import type { JudgeVerdict } from "./judge.js";
-import type { ProviderMode } from "./providers.js";
-import type { FixtureVerification } from "./sandbox.js";
-import type { CoverageReport, FailureClass, PrunedHtmlResult, SerpTriageResult } from "./triage.js";
+import { type CostSummary, formatCostUsd, type ModelRate } from "./cost";
+import type { PatchAuditVerdict } from "./judge";
+import type { ProviderMode } from "./providers";
+import type { FixtureVerification } from "./sandbox";
+import type { CoverageReport, PrunedHtmlResult, SerpTriageResult, TriageVerdict } from "./triage";
 
 export type LoopFinalStatus =
   | "HEALTHY_NOOP"
-  | "HALTED_ANTI_BOT"
-  | "HALTED_ENCRYPTED_REDIRECT"
-  | "SKIPPED_DUPLICATE_PR"
-  | "PR_READY"
+  | "HALTED_BLOCKED"
+  | "HALTED_UNSUPPORTED"
+  | "HALTED_UNKNOWN"
+  | "SKIPPED_DUPLICATE"
+  | "CANDIDATE_READY"
   | "PR_OPENED"
   | "ESCALATED_FAIL_CLOSED";
+
+export type JudgeSummaryStatus = "pass" | "fail" | "skipped" | null;
 
 export interface RunLedgerEntry {
   runId: string;
   timestamp: string;
   fixture: string;
   mode: ProviderMode;
-  classification: FailureClass;
+  verdict: TriageVerdict;
   driftSignature: string;
-  rawHtmlTokens: number;
-  prunedHtmlTokens: number;
-  tokenReductionPct: number;
+  rawChars: number;
+  prunedChars: number;
+  approxContextTokensBefore: number;
+  approxContextTokensAfter: number;
+  contextReductionPct: number;
   attempts: number;
-  estimatedCostUsd: number;
-  judgePassed: boolean | null;
+  modelsUsed: string[];
+  uncachedInputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  estimatedCostUsd: number | null;
+  staticCheckPassed: boolean | null;
+  llmJudgeStatus: JudgeSummaryStatus;
   finalStatus: LoopFinalStatus;
   branchName?: string;
+  branchRetained?: boolean;
   prUrl?: string;
+  artifactDir: string;
   summary: string;
 }
 
@@ -45,6 +58,8 @@ export interface PrPublisher {
   publish(input: PrPublishInput): string;
 }
 
+export type PrStatusChecker = (repoRoot: string, prUrl: string) => boolean;
+
 export const githubCliPrPublisher: PrPublisher = {
   publish({ repoRoot, branchName, title, body }: PrPublishInput): string {
     execFileSync("git", ["push", "-u", "origin", branchName], {
@@ -55,7 +70,19 @@ export const githubCliPrPublisher: PrPublisher = {
 
     return execFileSync(
       "gh",
-      ["pr", "create", "--head", branchName, "--base", "main", "--title", title, "--body", body],
+      [
+        "pr",
+        "create",
+        "--draft",
+        "--head",
+        branchName,
+        "--base",
+        "main",
+        "--title",
+        title,
+        "--body",
+        body,
+      ],
       {
         cwd: repoRoot,
         encoding: "utf8",
@@ -68,6 +95,7 @@ export const githubCliPrPublisher: PrPublisher = {
 export interface RunHandoffConfig {
   repoRoot: string;
   ledgerPath: string;
+  runsDir?: string;
   runId: string;
   timestamp: string;
   fixtureName: string;
@@ -75,31 +103,74 @@ export interface RunHandoffConfig {
   maxRetries: number;
   maxCostUsd: number;
   publisher?: PrPublisher;
+  isPrOpen?: PrStatusChecker;
 }
 
-export interface HealedBundleInput {
+export interface CandidateBundleInput {
   triage: SerpTriageResult;
   branchName: string;
+  branchRetained: boolean;
   attempts: number;
-  estimatedCostUsd: number;
+  costSummary: CostSummary;
   verifications: FixtureVerification[];
   changedFiles: string[];
-  judge: JudgeVerdict;
+  diff: string;
+  audit: PatchAuditVerdict;
   openPr: boolean;
-  onBeforePublish?: (prTitle: string) => void;
 }
 
 export interface EscalationInput {
   triage: SerpTriageResult;
   attempts: number;
-  estimatedCostUsd: number;
+  costSummary: CostSummary;
   failures: string[];
-  judge?: JudgeVerdict;
+  verifications?: FixtureVerification[];
+  changedFiles?: string[];
+  diff?: string;
+  audit?: PatchAuditVerdict;
 }
 
 function appendLedgerEntry(ledgerPath: string, entry: RunLedgerEntry): void {
   mkdirSync(path.dirname(ledgerPath), { recursive: true });
   appendFileSync(ledgerPath, `${JSON.stringify(entry)}\n`, "utf8");
+}
+
+function writeRunArtifacts(
+  artifactDir: string,
+  payload: {
+    entry: RunLedgerEntry;
+    reportMarkdown: string;
+    diff?: string;
+    verifications?: FixtureVerification[];
+    audit?: PatchAuditVerdict;
+    costSummary?: CostSummary;
+    failures?: string[];
+  },
+): void {
+  mkdirSync(artifactDir, { recursive: true });
+  writeFileSync(
+    path.join(artifactDir, "result.json"),
+    `${JSON.stringify(
+      {
+        entry: payload.entry,
+        verifications: payload.verifications ?? [],
+        audit: payload.audit ?? null,
+        costSummary: payload.costSummary ?? null,
+        failures: payload.failures ?? [],
+      },
+      null,
+      2,
+    )}\n`,
+    "utf8",
+  );
+  writeFileSync(
+    path.join(artifactDir, "report.md"),
+    `${payload.reportMarkdown.trimEnd()}\n`,
+    "utf8",
+  );
+  if (payload.diff && payload.diff.trim().length > 0) {
+    writeFileSync(path.join(artifactDir, "candidate.patch"), `${payload.diff.trimEnd()}\n`, "utf8");
+  }
 }
 
 export function readLedgerEntries(ledgerPath: string): RunLedgerEntry[] {
@@ -113,176 +184,404 @@ export function readLedgerEntries(ledgerPath: string): RunLedgerEntry[] {
     .map((line) => JSON.parse(line) as RunLedgerEntry);
 }
 
-export function hasActiveDriftSignature(ledgerPath: string, driftSignature: string): boolean {
-  return readLedgerEntries(ledgerPath).some(
-    (entry) =>
-      entry.driftSignature === driftSignature &&
-      (entry.finalStatus === "PR_OPENED" || entry.finalStatus === "PR_READY"),
+function localBranchExists(repoRoot: string, branchName: string): boolean {
+  try {
+    execFileSync("git", ["show-ref", "--verify", "--quiet", `refs/heads/${branchName}`], {
+      cwd: repoRoot,
+      stdio: "ignore",
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isPullRequestOpen(repoRoot: string, prUrl: string): boolean {
+  try {
+    const raw = execFileSync("gh", ["pr", "view", prUrl, "--json", "state"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 10_000,
+    }).trim();
+    const parsed = JSON.parse(raw) as { state?: unknown };
+    if (typeof parsed.state === "string") {
+      return parsed.state.toUpperCase() === "OPEN";
+    }
+    return true;
+  } catch {
+    // Offline, unauthenticated, or `gh` unavailable: fall back conservatively to active.
+    return true;
+  }
+}
+
+/**
+ * Deduplicates only when a prior ledger record represents an active, surviving
+ * candidate (an open PR or a retained local branch that still exists).
+ * Discarded dry runs and closed/merged PRs never block future repairs.
+ */
+export function hasActiveDriftSignature(
+  repoRoot: string,
+  ledgerPath: string,
+  driftSignature: string,
+  isPrOpen: PrStatusChecker = isPullRequestOpen,
+): boolean {
+  return readLedgerEntries(ledgerPath).some((entry) => {
+    if (entry.driftSignature !== driftSignature) {
+      return false;
+    }
+    if (entry.finalStatus === "PR_OPENED") {
+      if (typeof entry.prUrl === "string" && entry.prUrl.length > 0) {
+        return isPrOpen(repoRoot, entry.prUrl);
+      }
+      return true;
+    }
+    if (
+      entry.finalStatus === "CANDIDATE_READY" &&
+      entry.branchRetained === true &&
+      typeof entry.branchName === "string" &&
+      entry.branchName.length > 0
+    ) {
+      return localBranchExists(repoRoot, entry.branchName);
+    }
+    return false;
+  });
+}
+
+function summarizeLlmJudgeStatus(audit?: PatchAuditVerdict): JudgeSummaryStatus {
+  if (!audit) {
+    return null;
+  }
+  if (audit.llmJudge.status === "skipped") {
+    return "skipped";
+  }
+  return audit.llmJudge.passed ? "pass" : "fail";
+}
+
+function buildRepairPrTitle(fixtureName: string, driftSignature: string): string {
+  return `fix(parser): repair Google SERP layout drift [${driftSignature}] (${fixtureName})`;
+}
+
+export function formatTokenUsageLine(costSummary: CostSummary): string {
+  if (costSummary.calls.length === 0) {
+    return "none (0 model calls)";
+  }
+  const unavailableCount = costSummary.calls.filter((c) => c.usage === null).length;
+  if (unavailableCount === costSummary.calls.length) {
+    return "unknown (usage unavailable)";
+  }
+  const { uncachedInputTokens, cachedInputTokens, outputTokens } = costSummary.totalUsage;
+  const base = `uncached_input=${uncachedInputTokens}, cached_input=${cachedInputTokens}, output=${outputTokens}`;
+  if (unavailableCount > 0) {
+    return `${base} (partial; usage unavailable for ${unavailableCount} call${unavailableCount === 1 ? "" : "s"})`;
+  }
+  return base;
+}
+
+export function formatAppliedRatesLine(costSummary: CostSummary): string {
+  if (costSummary.calls.length === 0) {
+    return "none (zero model calls)";
+  }
+  const applied = new Map<string, ModelRate>();
+  let unlistedCount = 0;
+  for (const call of costSummary.calls) {
+    if (call.rate && call.rateKey) {
+      applied.set(call.rateKey, call.rate);
+    } else {
+      unlistedCount++;
+    }
+  }
+
+  if (applied.size === 0) {
+    return "unknown (unlisted model rate)";
+  }
+
+  const formatted = Array.from(applied.entries()).map(
+    ([key, rate]) =>
+      `\`${key}\` ($${rate.inputPerMillionUsd} in / $${rate.cachedInputPerMillionUsd} cached / $${rate.outputPerMillionUsd} out per 1M)`,
   );
+  if (unlistedCount > 0) {
+    formatted.push(
+      `unknown (unlisted model rate for ${unlistedCount} call${unlistedCount === 1 ? "" : "s"})`,
+    );
+  }
+  return formatted.join("; ");
 }
 
-function buildHealPrTitle(fixtureName: string, driftSignature: string): string {
-  return `fix(parser): heal Google SERP DOM drift [${driftSignature}] (${fixtureName})`;
-}
-
-function buildHealPrBody(input: {
+function buildCandidateReportMarkdown(input: {
+  runId: string;
   fixtureName: string;
   driftSignature: string;
   mode: ProviderMode;
   attempts: number;
   maxRetries: number;
-  estimatedCostUsd: number;
   maxCostUsd: number;
+  costSummary: CostSummary;
   pruned: PrunedHtmlResult | null;
   before: CoverageReport;
   verifications: FixtureVerification[];
   changedFiles: string[];
-  judge: JudgeVerdict;
+  audit: PatchAuditVerdict;
 }): string {
   const targetAfter = input.verifications.find((v) => v.role === "drifted-target");
   const pct = (rate: number): string => `${Math.round(rate * 100)}%`;
 
   const matrixRows = input.verifications
-    .map(
-      (v) =>
-        `| \`${v.name}\` | ${v.role} | ${v.healthy ? "PASS" : "FAIL"} | ${v.organicCount} | ${pct(v.cleanLinkRate)} | ${v.aiOverviewExtracted ? "yes" : "no"} | ${v.paginationNextPresent ? "yes" : "no"} |`,
-    )
+    .map((v) => {
+      const exactCol = v.exactMatch === null ? "n/a" : v.exactMatch ? "exact" : "MISMATCH";
+      return `| \`${v.name}\` | ${v.role} | ${v.healthy ? "PASS" : "FAIL"} | ${exactCol} | ${v.organicCount} | ${pct(v.cleanLinkRate)} | ${v.aiOverviewExtracted ? "yes" : "no"} | ${v.paginationNextPresent ? "yes" : "no"} |`;
+    })
     .join("\n");
 
-  const judgeRows = input.judge.criteria
+  const staticRows = input.audit.staticDiffCheck.criteria
     .map((c) => `- **${c.passed ? "PASS" : "FAIL"} — ${c.criterion}:** ${c.reason}`)
     .join("\n");
 
+  const llmJudgeSection =
+    input.audit.llmJudge.status === "skipped"
+      ? `### LLM Patch Judge: \`skipped\`\n\n- Reason: ${input.audit.llmJudge.reason}`
+      : [
+          `### LLM Patch Judge (\`${input.audit.llmJudge.provider}\`${input.audit.llmJudge.model ? ` / \`${input.audit.llmJudge.model}\`` : ""}): **${input.audit.llmJudge.passed ? "PASS" : "FAIL"}**`,
+          "",
+          ...input.audit.llmJudge.criteria.map(
+            (c) => `- **${c.passed ? "PASS" : "FAIL"} — ${c.criterion}:** ${c.reason}`,
+          ),
+        ].join("\n");
+
   const pruningLine = input.pruned
-    ? `${input.pruned.estimatedRawTokens} -> ${input.pruned.estimatedPrunedTokens} est. tokens (**${input.pruned.reductionPct}% reduction**)`
+    ? `${input.pruned.rawChars} -> ${input.pruned.prunedChars} chars (~${input.pruned.approxContextTokensBefore} -> ~${input.pruned.approxContextTokensAfter} approx. context tokens, **${input.pruned.reductionPct}% reduction**)`
     : "skipped";
+
+  const modelsLine =
+    input.costSummary.modelsUsed.length > 0
+      ? input.costSummary.modelsUsed.map((m) => `\`${m}\``).join(", ")
+      : input.costSummary.calls.length > 0
+        ? "CLI default (model ID not emitted by CLI)"
+        : "none";
+
+  const modeNotice =
+    input.mode === "replay"
+      ? "> **Mode notice (`replay`):** Executed offline with the deterministic replay patch. No live **Repair Agent** or LLM **Patch Judge** was invoked (`$0.00`)."
+      : `> **Mode notice (\`${input.mode}\`):** Executed live (${modelsLine}). Human review and merge remain mandatory.`;
 
   return `## Summary
 
-Autonomous self-healing loop detected a Google SERP DOM layout drift on \`${input.fixtureName}\` (drift signature \`${input.driftSignature}\`), verified it was not an anti-bot block or encrypted \`/goto\` redirect, patched \`src/parser/**\` inside an isolated \`git worktree\`, and passed all deterministic + fresh-context Judge gates.
+The **Repair Loop** (\`runId: ${input.runId}\`) classified \`${input.fixtureName}\` as **Layout Drift** (signature \`${input.driftSignature}\`), generated a parser-only **Candidate Patch** inside an isolated staged workspace, and verified it through **Deterministic Verification** and patch review.
 
-> **Human handoff boundary:** This loop never auto-merges parser changes to \`main\`. If you edit this PR to catch an edge case, run \`npm run eval:promote -- --html <snapshot.html> --name <slug>\` to lock that correction in as a permanent regression fixture.
+${modeNotice}
 
-## Field-Coverage Delta (\`${input.fixtureName}\`)
+> **Human handoff boundary:** This workflow opens a Draft PR and never merges to \`main\`. If you refine this patch for an edge case, capture it as a human-reviewed **Eval Case**:
+> \`npm run eval:promote -- --html <snapshot.html> --name <slug>\` (inspect draft JSON, then re-run with \`--confirm-reviewed\`).
 
-| Metric | Before (3am Drift) | After (Healed) |
+## Extraction Delta (\`${input.fixtureName}\`)
+
+| Metric | Before (Drift) | After (Candidate Patch) |
 | --- | --- | --- |
 | Organic results | ${input.before.organicCount} | ${targetAfter?.organicCount ?? 0} |
 | Unwrapped clean URLs | ${pct(input.before.cleanLinkRate)} | ${pct(targetAfter?.cleanLinkRate ?? 0)} |
 | AI Overview extracted | ${input.before.aiOverviewExtracted ? "yes" : "no"} | ${targetAfter?.aiOverviewExtracted ? "yes" : "no"} |
 | Pagination \`next_url\` | ${input.before.paginationNextPresent ? "yes" : "no"} | ${targetAfter?.paginationNextPresent ? "yes" : "no"} |
 
-## Regression & Unseen Hold-Out Matrix
+## Deterministic Verification Matrix
 
-| Fixture | Role | Status | Organic | Clean Links | AI Overview | Next URL |
-| --- | --- | --- | --- | --- | --- | --- |
+| Snapshot | Role | Status | Expected JSON | Organic | Clean Links | AI Overview | Next URL |
+| --- | --- | --- | --- | --- | --- | --- | --- |
 ${matrixRows}
 
-## Safety & Economics Ledger
+## Isolation, Usage & Cost Accounting
 
-- **Actor mode:** \`${input.mode}\` (${input.attempts} attempt${input.attempts === 1 ? "" : "s"}, max ${input.maxRetries})
-- **Write-scope Tamper Guard:** PASS (\`${input.changedFiles.join("`, `")}\` only; schemas, tests, fixtures, and workflows untouched)
-- **DOM Context Pruning:** ${pruningLine}
-- **Estimated run cost:** \`$${input.estimatedCostUsd.toFixed(2)}\` (cap \`$${input.maxCostUsd.toFixed(2)}\`)
+- **Run mode:** \`${input.mode}\` (${input.attempts} attempt${input.attempts === 1 ? "" : "s"}, max ${input.maxRetries})
+- **Write-scope enforcement:** PASS (\`${input.changedFiles.join("`, `")}\` only)
+- **DOM context pruning (char-based):** ${pruningLine}
+- **Models invoked:** ${modelsLine}
+- **Applied model rates:** ${formatAppliedRatesLine(input.costSummary)}
+- **Billed model token usage:** ${formatTokenUsageLine(input.costSummary)}
+- **Rate-based cost estimate:** \`${formatCostUsd(input.costSummary.totalCostUsd)}\` (pre-attempt ceiling \`$${input.maxCostUsd.toFixed(2)}\`)
 
-## Fresh-Context Judge Verdict (\`${input.judge.mode}\`: ${input.judge.passed ? "PASS" : "FAIL"})
+## Patch Review
 
-${judgeRows}
+### Static Diff Pre-Check (\`$0.00\`): **${input.audit.staticDiffCheck.passed ? "PASS" : "FAIL"}**
+
+${staticRows}
+
+${llmJudgeSection}
 `;
 }
 
-function buildEscalationReport(
-  fixtureName: string,
-  driftSignature: string,
-  attempts: number,
-  estimatedCostUsd: number,
-  failures: string[],
-): string {
+function buildEscalationReport(input: {
+  runId: string;
+  fixtureName: string;
+  driftSignature: string;
+  verdict: TriageVerdict;
+  attempts: number;
+  costSummary: CostSummary;
+  failures: string[];
+}): string {
   return [
-    `FAIL-CLOSED ESCALATION [${driftSignature}] (${fixtureName})`,
-    `Attempts: ${attempts} | Estimated cost: $${estimatedCostUsd.toFixed(2)} | No broken PR opened.`,
-    "Blocking reasons:",
-    ...failures.map((f) => `- ${f}`),
+    `# Fail-Closed Escalation (${input.runId})`,
+    "",
+    `- **Snapshot:** \`${input.fixtureName}\``,
+    `- **Triage Verdict:** \`${input.verdict}\` (signature \`${input.driftSignature}\`)`,
+    `- **Attempts:** ${input.attempts}`,
+    `- **Applied model rates:** ${formatAppliedRatesLine(input.costSummary)}`,
+    `- **Billed model token usage:** ${formatTokenUsageLine(input.costSummary)}`,
+    `- **Rate-based cost estimate:** \`${formatCostUsd(input.costSummary.totalCostUsd)}\``,
+    "- **Action:** No PR opened.",
+    "",
+    "## Blocking Reasons",
+    "",
+    ...input.failures.map((f) => `- ${f}`),
+  ].join("\n");
+}
+
+function buildNoopReport(input: {
+  runId: string;
+  fixtureName: string;
+  triage: SerpTriageResult;
+  finalStatus: LoopFinalStatus;
+  summary: string;
+}): string {
+  return [
+    `# Triage Outcome (${input.runId})`,
+    "",
+    `- **Snapshot:** \`${input.fixtureName}\``,
+    `- **Triage Verdict:** \`${input.triage.verdict}\` (route: \`${input.triage.routeTo}\`, signature: \`${input.triage.coverage.driftSignature}\`)`,
+    `- **Final Status:** \`${input.finalStatus}\``,
+    `- **Model Cost:** \`$0.00\` (0 model calls)`,
+    `- **Summary:** ${input.summary}`,
+    "",
+    "## Reasons",
+    "",
+    ...input.triage.reasons.map((r) => `- ${r}`),
   ].join("\n");
 }
 
 /**
- * Deep Run Outcome & Handoff module.
- *
- * Owns ledger entry assembly, drift-signature deduplication, PR/escalation report
- * rendering with live run budgets, and PR publishing through an injected seam.
+ * Run Artifact, Ledger, Deduplication, and Draft PR Handoff module.
  */
 export function createRunHandoff(config: RunHandoffConfig) {
   const publisher = config.publisher ?? githubCliPrPublisher;
+  const runsDir = config.runsDir ?? path.dirname(config.ledgerPath);
+  const artifactDir = path.join(runsDir, config.runId);
 
   const baseEntry = (triage: SerpTriageResult) => ({
     runId: config.runId,
     timestamp: config.timestamp,
     fixture: config.fixtureName,
     mode: config.mode,
-    classification: triage.classification,
+    verdict: triage.verdict,
     driftSignature: triage.coverage.driftSignature,
-    rawHtmlTokens: triage.rawHtmlTokens,
-    prunedHtmlTokens: triage.pruned?.estimatedPrunedTokens ?? 0,
-    tokenReductionPct: triage.pruned?.reductionPct ?? 0,
+    rawChars: triage.rawChars,
+    prunedChars: triage.pruned?.prunedChars ?? 0,
+    approxContextTokensBefore: triage.approxContextTokensBefore,
+    approxContextTokensAfter: triage.pruned?.approxContextTokensAfter ?? 0,
+    contextReductionPct: triage.pruned?.reductionPct ?? 0,
+    artifactDir,
   });
 
   return {
-    recordNoop(triage: SerpTriageResult, finalStatus: LoopFinalStatus, summary: string): RunLedgerEntry {
+    artifactDir,
+
+    hasActiveCandidate(driftSignature: string): boolean {
+      return hasActiveDriftSignature(
+        config.repoRoot,
+        config.ledgerPath,
+        driftSignature,
+        config.isPrOpen,
+      );
+    },
+
+    buildCandidateTitle(driftSignature: string): string {
+      return buildRepairPrTitle(config.fixtureName, driftSignature);
+    },
+
+    recordNoop(
+      triage: SerpTriageResult,
+      finalStatus: LoopFinalStatus,
+      summary: string,
+    ): RunLedgerEntry {
       const entry: RunLedgerEntry = {
         ...baseEntry(triage),
         attempts: 0,
+        modelsUsed: [],
+        uncachedInputTokens: 0,
+        cachedInputTokens: 0,
+        outputTokens: 0,
         estimatedCostUsd: 0,
-        judgePassed: null,
+        staticCheckPassed: null,
+        llmJudgeStatus: null,
         finalStatus,
         summary,
       };
+      const reportMarkdown = buildNoopReport({
+        runId: config.runId,
+        fixtureName: config.fixtureName,
+        triage,
+        finalStatus,
+        summary,
+      });
+      writeRunArtifacts(artifactDir, { entry, reportMarkdown });
       appendLedgerEntry(config.ledgerPath, entry);
       return entry;
     },
 
     recordEscalation(input: EscalationInput): { entry: RunLedgerEntry; escalationReport: string } {
-      const escalationReport = buildEscalationReport(
-        config.fixtureName,
-        input.triage.coverage.driftSignature,
-        input.attempts,
-        input.estimatedCostUsd,
-        input.failures,
-      );
+      const escalationReport = buildEscalationReport({
+        runId: config.runId,
+        fixtureName: config.fixtureName,
+        driftSignature: input.triage.coverage.driftSignature,
+        verdict: input.triage.verdict,
+        attempts: input.attempts,
+        costSummary: input.costSummary,
+        failures: input.failures,
+      });
       const entry: RunLedgerEntry = {
         ...baseEntry(input.triage),
         attempts: input.attempts,
-        estimatedCostUsd: input.estimatedCostUsd,
-        judgePassed: input.judge?.passed ?? false,
+        modelsUsed: input.costSummary.modelsUsed,
+        uncachedInputTokens: input.costSummary.totalUsage.uncachedInputTokens,
+        cachedInputTokens: input.costSummary.totalUsage.cachedInputTokens,
+        outputTokens: input.costSummary.totalUsage.outputTokens,
+        estimatedCostUsd: input.costSummary.totalCostUsd,
+        staticCheckPassed: input.audit ? input.audit.staticDiffCheck.passed : null,
+        llmJudgeStatus: summarizeLlmJudgeStatus(input.audit),
         finalStatus: "ESCALATED_FAIL_CLOSED",
         summary: `Fail-closed after ${input.attempts} attempt(s): ${input.failures[0] ?? "unknown failure"}`,
       };
+      writeRunArtifacts(artifactDir, {
+        entry,
+        reportMarkdown: escalationReport,
+        diff: input.diff,
+        verifications: input.verifications,
+        audit: input.audit,
+        costSummary: input.costSummary,
+        failures: input.failures,
+      });
       appendLedgerEntry(config.ledgerPath, entry);
       return { entry, escalationReport };
     },
 
-    recordHealed(input: HealedBundleInput): {
+    recordCandidate(input: CandidateBundleInput): {
       entry: RunLedgerEntry;
       prTitle: string;
       prBody: string;
     } {
-      const prTitle = buildHealPrTitle(config.fixtureName, input.triage.coverage.driftSignature);
-      const prBody = buildHealPrBody({
+      const prTitle = buildRepairPrTitle(config.fixtureName, input.triage.coverage.driftSignature);
+      const prBody = buildCandidateReportMarkdown({
+        runId: config.runId,
         fixtureName: config.fixtureName,
         driftSignature: input.triage.coverage.driftSignature,
         mode: config.mode,
         attempts: input.attempts,
         maxRetries: config.maxRetries,
-        estimatedCostUsd: input.estimatedCostUsd,
         maxCostUsd: config.maxCostUsd,
+        costSummary: input.costSummary,
         pruned: input.triage.pruned,
         before: input.triage.coverage,
         verifications: input.verifications,
         changedFiles: input.changedFiles,
-        judge: input.judge,
+        audit: input.audit,
       });
-
-      input.onBeforePublish?.(prTitle);
 
       const prUrl = input.openPr
         ? publisher.publish({
@@ -293,19 +592,34 @@ export function createRunHandoff(config: RunHandoffConfig) {
           })
         : undefined;
 
-      const finalStatus: LoopFinalStatus = prUrl ? "PR_OPENED" : "PR_READY";
+      const finalStatus: LoopFinalStatus = prUrl ? "PR_OPENED" : "CANDIDATE_READY";
+      const llmStatus = summarizeLlmJudgeStatus(input.audit);
       const entry: RunLedgerEntry = {
         ...baseEntry(input.triage),
         attempts: input.attempts,
-        estimatedCostUsd: input.estimatedCostUsd,
-        judgePassed: true,
+        modelsUsed: input.costSummary.modelsUsed,
+        uncachedInputTokens: input.costSummary.totalUsage.uncachedInputTokens,
+        cachedInputTokens: input.costSummary.totalUsage.cachedInputTokens,
+        outputTokens: input.costSummary.totalUsage.outputTokens,
+        estimatedCostUsd: input.costSummary.totalCostUsd,
+        staticCheckPassed: input.audit.staticDiffCheck.passed,
+        llmJudgeStatus: llmStatus,
         finalStatus,
         branchName: input.branchName,
+        branchRetained: input.branchRetained,
         prUrl,
         summary: prUrl
-          ? `Opened reviewable PR: ${prUrl}`
-          : `Patch verified across v1 + v2 + unseen hold-out + Judge ($${input.estimatedCostUsd.toFixed(2)}); PR bundle ready.`,
+          ? `Opened Draft PR: ${prUrl}`
+          : `Candidate Patch verified (static=PASS, llmJudge=${llmStatus ?? "n/a"}, cost=${formatCostUsd(input.costSummary.totalCostUsd)}); Run Artifact saved.`,
       };
+      writeRunArtifacts(artifactDir, {
+        entry,
+        reportMarkdown: prBody,
+        diff: input.diff,
+        verifications: input.verifications,
+        audit: input.audit,
+        costSummary: input.costSummary,
+      });
       appendLedgerEntry(config.ledgerPath, entry);
       return { entry, prTitle, prBody };
     },

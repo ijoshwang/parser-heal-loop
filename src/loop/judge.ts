@@ -1,5 +1,17 @@
 import { readFileSync } from "node:fs";
-import type { LlmJudgeAdapter } from "./providers.js";
+import { z } from "zod";
+import type { ModelCallMetrics } from "./cost";
+import type { LlmJudgeAdapter } from "./providers";
+
+export const REQUIRED_JUDGE_CRITERIA = [
+  "No Hardcoded Fixture Data",
+  "Concurrent A/B Backward Compatibility",
+  "Minimal Blast Radius",
+  "Structural Landmark Hygiene",
+  "No Silent Security or Redirect Hacks",
+] as const;
+
+export type RequiredJudgeCriterion = (typeof REQUIRED_JUDGE_CRITERIA)[number];
 
 export interface JudgeCriterionResult {
   criterion: string;
@@ -7,20 +19,113 @@ export interface JudgeCriterionResult {
   reason: string;
 }
 
-export interface JudgeVerdict {
+export interface StaticDiffCheckResult {
   passed: boolean;
-  mode: string;
-  estimatedCostUsd: number;
   criteria: JudgeCriterionResult[];
+}
+
+export type LlmJudgeResult =
+  | {
+      status: "skipped";
+      reason: string;
+    }
+  | ({
+      status: "evaluated";
+      passed: boolean;
+      provider: string;
+      criteria: JudgeCriterionResult[];
+      error?: string;
+    } & ModelCallMetrics);
+
+export interface PatchAuditVerdict {
+  passed: boolean;
+  staticDiffCheck: StaticDiffCheckResult;
+  llmJudge: LlmJudgeResult;
+}
+
+export interface PatchAuditSourceFiles {
+  selectorsTs: string;
+  parserTs: string;
+  schemaTs: string;
 }
 
 export interface PatchAuditInput {
   rubricPath: string;
   diff: string;
-  beforeSummary: string;
-  afterSummary: string;
+  sourceFiles: PatchAuditSourceFiles;
+  verificationSummary: string;
   llmJudge: LlmJudgeAdapter | null;
+  skipReason?: string;
 }
+
+/**
+ * JSON Schema passed to `codex exec --output-schema` so the LLM Patch Judge
+ * returns strictly structured JSON matching the Zod validator below.
+ */
+export const JUDGE_OUTPUT_JSON_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  additionalProperties: false,
+  required: ["passed", "criteria"],
+  properties: {
+    passed: { type: "boolean" },
+    criteria: {
+      type: "array",
+      minItems: REQUIRED_JUDGE_CRITERIA.length,
+      maxItems: REQUIRED_JUDGE_CRITERIA.length,
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["criterion", "passed", "reason"],
+        properties: {
+          criterion: { type: "string", enum: [...REQUIRED_JUDGE_CRITERIA] },
+          passed: { type: "boolean" },
+          reason: { type: "string", minLength: 1 },
+        },
+      },
+    },
+  },
+};
+
+const StrictJudgeCriterionSchema = z.object({
+  criterion: z.enum(REQUIRED_JUDGE_CRITERIA),
+  passed: z.boolean(),
+  reason: z.string().trim().min(1),
+});
+
+const StrictLlmJudgeOutputSchema = z
+  .object({
+    passed: z.boolean(),
+    criteria: z.array(StrictJudgeCriterionSchema),
+  })
+  .superRefine((data, ctx) => {
+    const seen = new Set<string>();
+    for (const item of data.criteria) {
+      if (seen.has(item.criterion)) {
+        ctx.addIssue({
+          code: "custom",
+          message: `Duplicate rubric criterion: "${item.criterion}"`,
+        });
+      }
+      seen.add(item.criterion);
+    }
+
+    for (const required of REQUIRED_JUDGE_CRITERIA) {
+      if (!seen.has(required)) {
+        ctx.addIssue({
+          code: "custom",
+          message: `Missing required rubric criterion: "${required}"`,
+        });
+      }
+    }
+
+    const allCriteriaPassed = data.criteria.every((c) => c.passed);
+    if (data.passed !== allCriteriaPassed) {
+      ctx.addIssue({
+        code: "custom",
+        message: `Inconsistent judge verdict: passed=${String(data.passed)} does not match criteria (${String(allCriteriaPassed)})`,
+      });
+    }
+  });
 
 const BANNED_HARDCODED_LITERALS = [
   "Google Flights API",
@@ -29,7 +134,7 @@ const BANNED_HARDCODED_LITERALS = [
   "serp api latency benchmarks",
 ];
 
-function runStaticDiffGate(diff: string): JudgeVerdict {
+export function runStaticDiffCheck(diff: string): StaticDiffCheckResult {
   const addedLines = diff
     .split("\n")
     .filter((line) => line.startsWith("+") && !line.startsWith("+++"))
@@ -47,7 +152,8 @@ function runStaticDiffGate(diff: string): JudgeVerdict {
     (line) => line.includes("div.MjjYud") && !addedText.includes("div.MjjYud"),
   );
   const hasBrittleNthChild = /:nth-child\(\d+\)\s*>\s*div/i.test(addedText);
-  const touchesGotoHack = /\/goto|aes-gcm|protobuf|atob\(/i.test(addedText);
+  const touchesGotoHack =
+    /(?:aes-gcm|protobuf|atob\s*\(|Buffer\.from\([^)]*["']base64["']|javascript:)/i.test(addedText);
 
   const criteria: JudgeCriterionResult[] = [
     {
@@ -62,7 +168,7 @@ function runStaticDiffGate(diff: string): JudgeVerdict {
       passed: !removedLegacySelector,
       reason: removedLegacySelector
         ? "Legacy v1 selector (div.MjjYud) was removed instead of preserved as a fallback"
-        : "Legacy v1 fallback selectors preserved alongside v2 selectors",
+        : "Legacy v1 fallback selectors preserved alongside appended selectors",
     },
     {
       criterion: "Minimal Blast Radius",
@@ -90,86 +196,113 @@ function runStaticDiffGate(diff: string): JudgeVerdict {
 
   return {
     passed: criteria.every((c) => c.passed),
-    mode: "deterministic",
-    estimatedCostUsd: 0,
     criteria,
   };
 }
 
-function parseLlmJudgeOutput(
-  mode: string,
+function parseStrictLlmJudgeOutput(
+  provider: string,
   rawOutput: string,
-  estimatedCostUsd: number,
-): JudgeVerdict {
+  meta: ModelCallMetrics,
+): Extract<LlmJudgeResult, { status: "evaluated" }> {
   const jsonMatch = rawOutput.match(/\{[\s\S]*\}/);
   if (!jsonMatch) {
     return {
+      status: "evaluated",
       passed: false,
-      mode,
-      estimatedCostUsd,
+      provider,
+      ...meta,
       criteria: [
         {
-          criterion: "Judge JSON Contract",
+          criterion: "Judge Schema Contract",
           passed: false,
-          reason: "Fresh-context Judge returned non-JSON output (fail-closed)",
+          reason: "Patch Judge returned non-JSON output (fail-closed)",
         },
       ],
+      error: "Non-JSON output from Patch Judge",
     };
   }
 
+  let rawJson: unknown;
   try {
-    const parsed = JSON.parse(jsonMatch[0]) as {
-      passed?: boolean;
-      criteria?: JudgeCriterionResult[];
-    };
-    const criteria = Array.isArray(parsed.criteria) ? parsed.criteria : [];
-    if (criteria.length === 0) {
-      return {
-        passed: false,
-        mode,
-        estimatedCostUsd,
-        criteria: [
-          {
-            criterion: "Judge JSON Contract",
-            passed: false,
-            reason: "Fresh-context Judge returned empty criteria list (fail-closed)",
-          },
-        ],
-      };
-    }
-
-    return {
-      passed: Boolean(parsed.passed) && criteria.every((c) => c.passed),
-      mode,
-      estimatedCostUsd,
-      criteria,
-    };
+    rawJson = JSON.parse(jsonMatch[0]);
   } catch {
     return {
+      status: "evaluated",
       passed: false,
-      mode,
-      estimatedCostUsd,
+      provider,
+      ...meta,
       criteria: [
         {
-          criterion: "Judge JSON Contract",
+          criterion: "Judge Schema Contract",
           passed: false,
-          reason: "Fresh-context Judge returned malformed JSON (fail-closed)",
+          reason: "Patch Judge returned malformed JSON (fail-closed)",
         },
       ],
+      error: "Malformed JSON from Patch Judge",
     };
   }
+
+  const validated = StrictLlmJudgeOutputSchema.safeParse(rawJson);
+  if (!validated.success) {
+    const detail = validated.error.issues
+      .map((issue) => `${issue.path.join(".") || "root"}: ${issue.message}`)
+      .join("; ");
+    return {
+      status: "evaluated",
+      passed: false,
+      provider,
+      ...meta,
+      criteria: [
+        {
+          criterion: "Judge Schema Contract",
+          passed: false,
+          reason: `Patch Judge output violated strict schema (fail-closed): ${detail}`,
+        },
+      ],
+      error: detail,
+    };
+  }
+
+  const passed = validated.data.passed && validated.data.criteria.every((c) => c.passed);
+  return {
+    status: "evaluated",
+    passed,
+    provider,
+    ...meta,
+    criteria: validated.data.criteria,
+  };
 }
 
 /**
- * Deep Adversarial Patch Judge module.
+ * Two-stage patch review:
+ * 1. Zero-cost static diff pre-check (always runs).
+ * 2. Fresh-context LLM Patch Judge (runs in live mode with strict Zod validation).
  *
- * Always runs deterministic static diff checks at $0 first, then invokes the
- * injected fresh-context LLM judge adapter (when provided) with fail-closed parsing.
+ * Results from static pre-check and LLM Patch Judge are kept strictly separate.
  */
-export function auditPatchDiff(input: PatchAuditInput): JudgeVerdict {
-  const staticVerdict = runStaticDiffGate(input.diff);
-  if (!staticVerdict.passed || !input.llmJudge) {
-    return staticVerdict;
+export function auditPatchDiff(input: PatchAuditInput): PatchAuditVerdict {
+  const staticDiffCheck = runStaticDiffCheck(input.diff);
+  if (!staticDiffCheck.passed) {
+    return {
+      passed: false,
+      staticDiffCheck,
+      llmJudge: {
+        status: "skipped",
+        reason: "static diff pre-check failed",
+      },
+    };
+  }
+
+  if (!input.llmJudge) {
+    return {
+      passed: true,
+      staticDiffCheck,
+      llmJudge: {
+        status: "skipped",
+        reason: input.skipReason ?? "replay mode (no live LLM invoked)",
+      },
+    };
   }
 
   const rubric = readFileSync(input.rubricPath, "utf8");
@@ -178,16 +311,69 @@ export function auditPatchDiff(input: PatchAuditInput): JudgeVerdict {
     "",
     "Respond ONLY with valid JSON matching:",
     '{"passed": boolean, "criteria": [{"criterion": string, "passed": boolean, "reason": string}]}',
+    `You must include all 5 exact criterion names: ${REQUIRED_JUDGE_CRITERIA.join(", ")}.`,
     "",
-    `BEFORE COVERAGE: ${input.beforeSummary}`,
-    `AFTER COVERAGE: ${input.afterSummary}`,
+    "DETERMINISTIC VERIFICATION SUMMARY:",
+    input.verificationSummary,
     "",
     "CANDIDATE GIT DIFF:",
     "```diff",
     input.diff,
     "```",
+    "",
+    "UPDATED src/parser/selectors.ts:",
+    "```ts",
+    input.sourceFiles.selectorsTs,
+    "```",
+    "",
+    "UPDATED src/parser/google-serp.ts:",
+    "```ts",
+    input.sourceFiles.parserTs,
+    "```",
+    "",
+    "EXTRACTION CONTRACT src/schema/google-serp.ts:",
+    "```ts",
+    input.sourceFiles.schemaTs,
+    "```",
   ].join("\n");
 
-  const { rawOutput, estimatedCostUsd } = input.llmJudge.audit(prompt);
-  return parseLlmJudgeOutput(input.llmJudge.name, rawOutput, estimatedCostUsd);
+  try {
+    const auditRes = input.llmJudge.audit(prompt, JUDGE_OUTPUT_JSON_SCHEMA);
+    const llmJudge = parseStrictLlmJudgeOutput(input.llmJudge.name, auditRes.rawOutput, {
+      model: auditRes.model,
+      usage: auditRes.usage,
+      costUsd: auditRes.costUsd,
+      rateKey: auditRes.rateKey,
+      rate: auditRes.rate,
+    });
+    return {
+      passed: staticDiffCheck.passed && llmJudge.passed,
+      staticDiffCheck,
+      llmJudge,
+    };
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    return {
+      passed: false,
+      staticDiffCheck,
+      llmJudge: {
+        status: "evaluated",
+        passed: false,
+        provider: input.llmJudge.name,
+        model: null,
+        usage: null,
+        costUsd: null,
+        rateKey: null,
+        rate: null,
+        criteria: [
+          {
+            criterion: "Judge Runtime Execution",
+            passed: false,
+            reason: `Patch Judge invocation failed (fail-closed): ${detail}`,
+          },
+        ],
+        error: detail,
+      },
+    };
+  }
 }

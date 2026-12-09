@@ -1,0 +1,32 @@
+{
+  "engine": "google",
+  "query": "cheerio typescript html parser",
+  "organic_results": [
+    {
+      "position": 1,
+      "title": "Cheerio Documentation",
+      "link": "https://cheerio.js.org/docs/intro",
+      "domain": "cheerio.js.org",
+      "snippet": "Fast, flexible, and lean implementation of core jQuery designed specifically for the server."
+    },
+    {
+      "position": 2,
+      "title": "cheeriojs/cheerio on GitHub",
+      "link": "https://github.com/cheeriojs/cheerio",
+      "domain": "github.com",
+      "snippet": null
+    },
+    {
+      "position": 3,
+      "title": "TypeScript Documentation",
+      "link": "https://www.typescriptlang.org/docs/",
+      "domain": "typescriptlang.org",
+      "snippet": "Official TypeScript handbook and reference for strict type checking in Node.js projects."
+    }
+  ],
+  "ai_overview": null,
+  "pagination": {
+    "current_page": 1,
+    "next_url": null
+  }
+}

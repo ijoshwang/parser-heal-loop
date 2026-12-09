@@ -18,5 +18,5 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run check
-      - name: Verify full 4-scenario replay loop
+      - name: Verify offline replay suite
         run: npm run loop:replay

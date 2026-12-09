@@ -1,6 +1,7 @@
 /**
- * Deterministic replay patch payload used exclusively by the Replay adapter
- * so the 4-scenario demonstration runs locally without model API keys.
+ * Deterministic replay patch payload used exclusively by the offline `replay`
+ * mode so the full orchestration, isolation, and verification pipeline can be
+ * exercised without invoking live models.
  */
 export const REPLAY_PATCHED_SELECTORS = `/**
  * Ordered fallback selector chains for the Google SERP parser.
@@ -35,8 +36,8 @@ export const GOOGLE_SERP_SELECTORS: GoogleSerpSelectors = {
 `;
 
 export const REPLAY_PATCHED_PARSER = `import * as cheerio from "cheerio";
-import { GOOGLE_SERP_SELECTORS } from "./selectors.js";
-import type { AiOverview, GoogleSerpOutput, OrganicResult } from "../schema/google-serp.js";
+import { GOOGLE_SERP_SELECTORS } from "./selectors";
+import type { AiOverview, GoogleSerpOutput, OrganicResult } from "../schema/google-serp";
 
 type CheerioSelection = ReturnType<cheerio.CheerioAPI>;
 
@@ -127,7 +128,7 @@ export function parseGoogleSerp(html: string): GoogleSerpOutput {
     const title = firstText($card, GOOGLE_SERP_SELECTORS.organicTitle);
     const rawHref = firstHref($card, GOOGLE_SERP_SELECTORS.organicLink);
     const link = unwrapOutboundUrl(rawHref);
-    const snippet = firstText($card, GOOGLE_SERP_SELECTORS.organicSnippet);
+    const snippetText = firstText($card, GOOGLE_SERP_SELECTORS.organicSnippet);
 
     if (title && link) {
       organicResults.push({
@@ -135,7 +136,7 @@ export function parseGoogleSerp(html: string): GoogleSerpOutput {
         title,
         link,
         domain: extractDomain(link),
-        snippet,
+        snippet: snippetText || null,
       });
     }
   });

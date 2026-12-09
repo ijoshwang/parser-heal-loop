@@ -1,6 +1,6 @@
 node_modules/
 dist/
 .pnpm-store/
-.serp-heal-worktrees/
-runs/*.local.jsonl
+.parser-repair-worktrees/
+runs/
 .DS_Store

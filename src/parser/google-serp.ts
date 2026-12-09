@@ -1,6 +1,6 @@
 import * as cheerio from "cheerio";
-import { GOOGLE_SERP_SELECTORS } from "./selectors.js";
-import type { AiOverview, GoogleSerpOutput, OrganicResult } from "../schema/google-serp.js";
+import type { AiOverview, GoogleSerpOutput, OrganicResult } from "../schema/google-serp";
+import { GOOGLE_SERP_SELECTORS } from "./selectors";
 
 type CheerioSelection = ReturnType<cheerio.CheerioAPI>;
 
@@ -14,10 +14,7 @@ function firstMatchingElements($: cheerio.CheerioAPI, selectors: string[]): Chee
   return $([]);
 }
 
-function firstText(
-  $root: CheerioSelection,
-  selectors: string[],
-): string {
+function firstText($root: CheerioSelection, selectors: string[]): string {
   for (const selector of selectors) {
     const text = $root.find(selector).first().text().trim();
     if (text.length > 0) {
@@ -27,10 +24,7 @@ function firstText(
   return "";
 }
 
-function firstHref(
-  $root: CheerioSelection,
-  selectors: string[],
-): string {
+function firstHref($root: CheerioSelection, selectors: string[]): string {
   for (const selector of selectors) {
     const href = $root.find(selector).first().attr("href")?.trim() ?? "";
     if (href.length > 0) {
@@ -78,7 +72,7 @@ export function parseGoogleSerp(html: string): GoogleSerpOutput {
     const title = firstText($card, GOOGLE_SERP_SELECTORS.organicTitle);
     const rawHref = firstHref($card, GOOGLE_SERP_SELECTORS.organicLink);
     const link = unwrapOutboundUrl(rawHref);
-    const snippet = firstText($card, GOOGLE_SERP_SELECTORS.organicSnippet);
+    const snippetText = firstText($card, GOOGLE_SERP_SELECTORS.organicSnippet);
 
     if (title && link) {
       organicResults.push({
@@ -86,7 +80,7 @@ export function parseGoogleSerp(html: string): GoogleSerpOutput {
         title,
         link,
         domain: extractDomain(link),
-        snippet,
+        snippet: snippetText || null,
       });
     }
   });

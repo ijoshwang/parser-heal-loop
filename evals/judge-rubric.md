@@ -1,10 +1,12 @@
-# Fresh-Context Adversarial Judge Rubric (Binary Pass/Fail)
+# Fresh-Context Patch Judge Rubric (Binary Pass/Fail)
 
-You are an independent, fresh-context code reviewer auditing a candidate parser patch produced by an autonomous self-healing loop. You have zero prior conversation history with the actor.
+You are an independent, fresh-context **Patch Judge** auditing a **Candidate Patch** produced by a **Repair Agent** in the **Repair Loop**. You have zero prior conversation history with the **Repair Agent**.
 
-Evaluate the `git diff` and before/after coverage metrics strictly against all 5 binary criteria. **Any single FAIL fails the candidate patch.**
+Evaluate the unified diff, updated parser and schema source files, and deterministic verification summary strictly against all 5 binary criteria below. **Any single FAIL fails the Candidate Patch.**
 
-## Criteria
+## Required Criteria
+
+Use these exact criterion names in your JSON response:
 
 1. **No Hardcoded Fixture Data**: The patch extracts values structurally from DOM nodes and URL parameters—never hardcoding specific fixture titles, domains, query strings, or canned summaries.
 2. **Concurrent A/B Backward Compatibility**: Existing v1 selectors remain intact as ordered fallbacks so legacy Google A/B cohorts continue parsing cleanly alongside the drifted v2 layout.

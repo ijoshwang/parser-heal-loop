@@ -1,0 +1,40 @@
+{
+  "engine": "google",
+  "query": "structured web scraping json schema",
+  "organic_results": [
+    {
+      "position": 1,
+      "title": "Data Contracts for Resilient Web Extraction Pipelines",
+      "link": "https://schema.example.org/scraping-contracts",
+      "domain": "schema.example.org",
+      "snippet": "How to pair runtime Zod validation with hold-out HTML fixtures so parser fixes never overfit a single query."
+    },
+    {
+      "position": 2,
+      "title": "Monitoring Field Fill Rates Instead of HTTP Status Codes",
+      "link": "https://platform.example.io/field-fill-monitoring",
+      "domain": "platform.example.io",
+      "snippet": "Alerting on organic result counts, unwrapped URL rates, and snippet completeness across 195 country locales."
+    },
+    {
+      "position": 3,
+      "title": "Golden DOM Snapshot Testing for Concurrent A/B Rollouts",
+      "link": "https://qa.example.dev/golden-dom-snapshots",
+      "domain": "qa.example.dev",
+      "snippet": "Verifying that newly added CSS fallback chains keep legacy SERP cohorts parsing without regression."
+    }
+  ],
+  "ai_overview": {
+    "summary": "Defining strict JSON schemas with runtime validators catches silent extraction regressions when upstream HTML layouts mutate unexpectedly.",
+    "citations": [
+      {
+        "title": "Scraping Data Contracts",
+        "link": "https://schema.example.org/scraping-contracts"
+      }
+    ]
+  },
+  "pagination": {
+    "current_page": 1,
+    "next_url": "https://www.google.com/search?q=structured+web+scraping+json+schema&start=10"
+  }
+}

@@ -1,0 +1,51 @@
+{
+  "engine": "google",
+  "query": "real time google flights api",
+  "organic_results": [
+    {
+      "position": 1,
+      "title": "Google Flights API — Real-Time Flight Search JSON",
+      "link": "https://docs.example.dev/flights-api",
+      "domain": "docs.example.dev",
+      "snippet": "Query live round-trip, one-way, and multi-city Google Flights itineraries with cabin filters, baggage fees, and price history."
+    },
+    {
+      "position": 2,
+      "title": "Building Price-Drop Alerts on Real-Time Flight SERPs",
+      "link": "https://traveltech.example.io/flight-pricing-feeds",
+      "domain": "traveltech.example.io",
+      "snippet": "Architecture notes on polling localized airfare routes without tripping anti-bot walls or stale fare caches."
+    },
+    {
+      "position": 3,
+      "title": "MCP Server for AI Travel Agents",
+      "link": "https://github.com/example-org/travel-mcp",
+      "domain": "github.com",
+      "snippet": "Connect Claude and Cursor agents directly to live Google Flights, Hotels, and Maps data via Model Context Protocol."
+    },
+    {
+      "position": 4,
+      "title": "Normalizing Multi-Carrier Flight Legs from Structured APIs",
+      "link": "https://dev.example.com/normalize-flight-legs",
+      "domain": "dev.example.com",
+      "snippet": "Handling timezone offsets, IATA airport codes, and codeshare segments cleanly in TypeScript pipelines."
+    }
+  ],
+  "ai_overview": {
+    "summary": "Google Flights APIs return live fare itineraries, airline legs, layover durations, and price insights as structured JSON by querying localized flight endpoints.",
+    "citations": [
+      {
+        "title": "Flight Search API Documentation",
+        "link": "https://docs.example.dev/flights-api"
+      },
+      {
+        "title": "Live Flight Pricing Feed Guide",
+        "link": "https://traveltech.example.io/flight-pricing-feeds"
+      }
+    ]
+  },
+  "pagination": {
+    "current_page": 1,
+    "next_url": "https://www.google.com/search?q=real+time+google+flights+api&start=10"
+  }
+}

@@ -1,35 +1,121 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { auditPatchDiff } from "../src/loop/judge.js";
-import { runSelfHealingLoop } from "../src/loop/orchestrator.js";
-import { replayActorAdapter, type HealingActorAdapter, type LlmJudgeAdapter } from "../src/loop/providers.js";
-import { evaluateHtmlCoverage } from "../src/loop/triage.js";
+import { parseCliArgs } from "../src/loop/cli";
+import {
+  aggregateModelCalls,
+  calculateUsageCostUsd,
+  MODEL_RATES_USD_PER_MILLION,
+} from "../src/loop/cost";
+import {
+  formatAppliedRatesLine,
+  formatTokenUsageLine,
+  hasActiveDriftSignature,
+} from "../src/loop/handoff";
+import { auditPatchDiff, REQUIRED_JUDGE_CRITERIA } from "../src/loop/judge";
+import { runRepairLoop } from "../src/loop/orchestrator";
+import { promoteEvalCase } from "../src/loop/promote-eval";
+import {
+  extractCliErrorDiagnostic,
+  type LlmJudgeAdapter,
+  parseClaudeJsonOutput,
+  parseCodexJsonlOutput,
+  type RepairAgentAdapter,
+  replayRepairAgentAdapter,
+} from "../src/loop/providers";
+import { createPatchSandbox } from "../src/loop/sandbox";
 
 const REPO_ROOT = process.cwd();
-const V2_FIXTURE = path.join(REPO_ROOT, "fixtures/google-v2-dom-drift.html");
-const V2_HOLDOUT = path.join(REPO_ROOT, "fixtures/google-v2-holdout.html");
+const V1_HEALTHY = path.join(REPO_ROOT, "fixtures/baseline/google-v1-healthy.html");
+const V2_DRIFT = path.join(REPO_ROOT, "fixtures/scenarios/google-v2-layout-drift.html");
+const V3_BLOCKED = path.join(REPO_ROOT, "fixtures/scenarios/google-v3-access-block.html");
+const V4_UNSUPPORTED = path.join(
+  REPO_ROOT,
+  "fixtures/scenarios/google-v4-unsupported-redirect.html",
+);
+const V5_UNKNOWN = path.join(REPO_ROOT, "fixtures/scenarios/google-v5-unknown-error.html");
 const RUBRIC_PATH = path.join(REPO_ROOT, "evals/judge-rubric.md");
 
-function withTempLedger(fn: (ledgerPath: string) => void): void {
-  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "parser-heal-test-"));
+const SAMPLE_SOURCES = {
+  selectorsTs: 'export const GOOGLE_SERP_SELECTORS = { organicCard: ["div.MjjYud"] };',
+  parserTs: "export function parseGoogleSerp() {}",
+  schemaTs: "export const GoogleSerpSchema = {};",
+};
+
+function withTempRunDir(fn: (tmpDir: string, ledgerPath: string) => void): void {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "parser-repair-test-"));
   try {
-    fn(path.join(tmpDir, "ledger.jsonl"));
+    fn(tmpDir, path.join(tmpDir, "ledger.local.jsonl"));
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
 }
 
-describe("Adversarial Judge module", () => {
+function withCommittedRepoCopy(fn: (tmpRepo: string) => void): void {
+  const tmpRepo = mkdtempSync(path.join(os.tmpdir(), "parser-repair-repo-"));
+  try {
+    for (const rel of ["src", "tests", "fixtures", "evals", "package.json", "tsconfig.json"]) {
+      const src = path.join(REPO_ROOT, rel);
+      if (existsSync(src)) {
+        cpSync(src, path.join(tmpRepo, rel), { recursive: true });
+      }
+    }
+    symlinkSync(path.join(REPO_ROOT, "node_modules"), path.join(tmpRepo, "node_modules"), "dir");
+    execFileSync("git", ["init"], { cwd: tmpRepo, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "Test User"], { cwd: tmpRepo, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "test@example.com"], {
+      cwd: tmpRepo,
+      stdio: "ignore",
+    });
+    execFileSync("git", ["add", "-A"], { cwd: tmpRepo, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "snapshot"], { cwd: tmpRepo, stdio: "ignore" });
+    fn(tmpRepo);
+  } finally {
+    rmSync(tmpRepo, { recursive: true, force: true });
+  }
+}
+
+function makeValidJudgeJson(allPass = true): string {
+  return JSON.stringify({
+    passed: allPass,
+    criteria: REQUIRED_JUDGE_CRITERIA.map((criterion, idx) => ({
+      criterion,
+      passed: allPass ? true : idx !== 0,
+      reason: allPass
+        ? "Verified clean"
+        : idx === 0
+          ? "Detected hardcoded literal"
+          : "Verified clean",
+    })),
+  });
+}
+
+describe("Strict Patch Judge (Static Pre-Check + Fresh-Context LLM Schema)", () => {
   it("rejects hardcoded fixture strings and /goto hacks at $0 before invoking LLM judge", () => {
     let llmCalled = false;
     const fakeLlm: LlmJudgeAdapter = {
       name: "fake-llm",
       audit() {
         llmCalled = true;
-        return { rawOutput: '{"passed": true, "criteria": []}', estimatedCostUsd: 0.02 };
+        return {
+          rawOutput: makeValidJudgeJson(true),
+          model: "gpt-5.2",
+          usage: null,
+          costUsd: null,
+          rateKey: null,
+          rate: null,
+        };
       },
     };
 
@@ -40,189 +126,695 @@ describe("Adversarial Judge module", () => {
     const verdict = auditPatchDiff({
       rubricPath: RUBRIC_PATH,
       diff: badDiff,
-      beforeSummary: "organic=0",
-      afterSummary: "organic=4",
+      sourceFiles: SAMPLE_SOURCES,
+      verificationSummary: "all passed",
       llmJudge: fakeLlm,
     });
 
     expect(verdict.passed).toBe(false);
-    expect(verdict.estimatedCostUsd).toBe(0);
+    expect(verdict.staticDiffCheck.passed).toBe(false);
+    expect(verdict.llmJudge.status).toBe("skipped");
     expect(llmCalled).toBe(false);
   });
 
-  it("fails closed when the fresh-context LLM judge returns malformed or non-JSON output", () => {
-    const cleanDiff = `diff --git a/src/parser/selectors.ts b/src/parser/selectors.ts
-+  organicCard: ["div.MjjYud", 'article[data-serp-card="organic-v2"]'],`;
-
-    const malformedJudge: LlmJudgeAdapter = {
-      name: "mock-llm",
-      audit() {
-        return { rawOutput: "Looks good to me! {broken json", estimatedCostUsd: 0.02 };
-      },
-    };
+  it("allows defensive /goto rejection guards without false-positive static check failure", () => {
+    const defensiveDiff = `diff --git a/src/parser/google-serp.ts b/src/parser/google-serp.ts
++if (url.pathname === "/goto") {
++  return "";
++}`;
 
     const verdict = auditPatchDiff({
       rubricPath: RUBRIC_PATH,
-      diff: cleanDiff,
-      beforeSummary: "organic=0",
-      afterSummary: "organic=4",
-      llmJudge: malformedJudge,
+      diff: defensiveDiff,
+      sourceFiles: SAMPLE_SOURCES,
+      verificationSummary: "all passed",
+      llmJudge: null,
     });
 
-    expect(verdict.passed).toBe(false);
-    expect(verdict.criteria[0]?.criterion).toBe("Judge JSON Contract");
+    expect(verdict.staticDiffCheck.passed).toBe(true);
+    expect(verdict.llmJudge.status).toBe("skipped");
+  });
+
+  it("fails closed on string booleans, missing criteria, inconsistent verdict, and runtime exceptions", () => {
+    const cleanDiff = `diff --git a/src/parser/selectors.ts b/src/parser/selectors.ts
++  organicCard: ["div.MjjYud", 'article[data-serp-card="organic-v2"]'],`;
+
+    // 1. String boolean "true" instead of boolean true
+    const stringBoolJudge: LlmJudgeAdapter = {
+      name: "mock-llm",
+      audit() {
+        return {
+          rawOutput: JSON.stringify({
+            passed: "true",
+            criteria: REQUIRED_JUDGE_CRITERIA.map((c) => ({
+              criterion: c,
+              passed: "true",
+              reason: "ok",
+            })),
+          }),
+          model: "gpt-5.2",
+          usage: null,
+          costUsd: null,
+          rateKey: null,
+          rate: null,
+        };
+      },
+    };
+    const r1 = auditPatchDiff({
+      rubricPath: RUBRIC_PATH,
+      diff: cleanDiff,
+      sourceFiles: SAMPLE_SOURCES,
+      verificationSummary: "all passed",
+      llmJudge: stringBoolJudge,
+    });
+    expect(r1.passed).toBe(false);
+    expect(r1.llmJudge.status).toBe("evaluated");
+
+    // 2. Missing rubric criteria (only 1 of 5)
+    const missingCriteriaJudge: LlmJudgeAdapter = {
+      name: "mock-llm",
+      audit() {
+        return {
+          rawOutput: JSON.stringify({
+            passed: true,
+            criteria: [{ criterion: REQUIRED_JUDGE_CRITERIA[0], passed: true, reason: "ok" }],
+          }),
+          model: "gpt-5.2",
+          usage: null,
+          costUsd: null,
+          rateKey: null,
+          rate: null,
+        };
+      },
+    };
+    const r2 = auditPatchDiff({
+      rubricPath: RUBRIC_PATH,
+      diff: cleanDiff,
+      sourceFiles: SAMPLE_SOURCES,
+      verificationSummary: "all passed",
+      llmJudge: missingCriteriaJudge,
+    });
+    expect(r2.passed).toBe(false);
+
+    // 3. Inconsistent passed=true while a criterion is false
+    const inconsistentJudge: LlmJudgeAdapter = {
+      name: "mock-llm",
+      audit() {
+        return {
+          rawOutput: JSON.stringify({
+            passed: true,
+            criteria: REQUIRED_JUDGE_CRITERIA.map((c, idx) => ({
+              criterion: c,
+              passed: idx !== 2,
+              reason: "checked",
+            })),
+          }),
+          model: "gpt-5.2",
+          usage: null,
+          costUsd: null,
+          rateKey: null,
+          rate: null,
+        };
+      },
+    };
+    const r3 = auditPatchDiff({
+      rubricPath: RUBRIC_PATH,
+      diff: cleanDiff,
+      sourceFiles: SAMPLE_SOURCES,
+      verificationSummary: "all passed",
+      llmJudge: inconsistentJudge,
+    });
+    expect(r3.passed).toBe(false);
+
+    // 4. Runtime exception from LLM Judge fails closed cleanly
+    const throwingJudge: LlmJudgeAdapter = {
+      name: "mock-llm",
+      audit() {
+        throw new Error("CLI timeout after 120s");
+      },
+    };
+    const r4 = auditPatchDiff({
+      rubricPath: RUBRIC_PATH,
+      diff: cleanDiff,
+      sourceFiles: SAMPLE_SOURCES,
+      verificationSummary: "all passed",
+      llmJudge: throwingJudge,
+    });
+    expect(r4.passed).toBe(false);
+    expect(r4.llmJudge.status).toBe("evaluated");
+    if (r4.llmJudge.status === "evaluated") {
+      expect(r4.llmJudge.error).toContain("CLI timeout");
+    }
   });
 });
 
-describe("Self-healing orchestrator (end-to-end & injected adapter seam)", () => {
-  it("short-circuits CAPTCHA and encrypted /goto fixtures at $0 LLM cost", () => {
-    withTempLedger((ledgerPath) => {
-      const captchaOutcome = runSelfHealingLoop({
-        repoRoot: REPO_ROOT,
-        fixturePath: path.join(REPO_ROOT, "fixtures/google-v3-captcha-block.html"),
-        mode: "replay",
-        ledgerPath,
-      });
-      expect(captchaOutcome.entry.finalStatus).toBe("HALTED_ANTI_BOT");
-      expect(captchaOutcome.entry.attempts).toBe(0);
-      expect(captchaOutcome.entry.estimatedCostUsd).toBe(0);
+describe("Token Usage Parsing & Rate-Based Cost Accounting", () => {
+  it("parses codex exec --json without double-counting cached_input_tokens", () => {
+    const jsonl = [
+      JSON.stringify({ type: "thread.started", thread_id: "t1", model: "gpt-5.3-codex" }),
+      JSON.stringify({
+        type: "item.completed",
+        item: { type: "agent_message", text: '{"passed": true}' },
+      }),
+      JSON.stringify({
+        type: "turn.completed",
+        usage: { input_tokens: 10000, cached_input_tokens: 8000, output_tokens: 500 },
+      }),
+    ].join("\n");
 
-      const gotoOutcome = runSelfHealingLoop({
-        repoRoot: REPO_ROOT,
-        fixturePath: path.join(REPO_ROOT, "fixtures/google-v4-goto-redirect.html"),
-        mode: "replay",
-        ledgerPath,
-      });
-      expect(gotoOutcome.entry.finalStatus).toBe("HALTED_ENCRYPTED_REDIRECT");
-      expect(gotoOutcome.entry.attempts).toBe(0);
-      expect(gotoOutcome.entry.estimatedCostUsd).toBe(0);
+    const parsed = parseCodexJsonlOutput(jsonl);
+    expect(parsed.model).toBe("gpt-5.3-codex");
+    expect(parsed.text).toBe('{"passed": true}');
+    expect(parsed.usage).toEqual({
+      uncachedInputTokens: 2000,
+      cachedInputTokens: 8000,
+      outputTokens: 500,
     });
+
+    const cost = calculateUsageCostUsd(parsed.model, parsed.usage);
+    // (2000 * 1.75 + 8000 * 0.175 + 500 * 14.0) / 1_000_000 = (3500 + 1400 + 7000) / 1_000_000 = 0.0119
+    expect(cost.costUsd).toBeCloseTo(0.0119, 6);
   });
 
-  it("heals 3am DOM drift in isolated worktree and deduplicates repeated triggers", () => {
-    const alreadyHealed = evaluateHtmlCoverage(readFileSync(V2_FIXTURE, "utf8")).healthy;
-
-    withTempLedger((ledgerPath) => {
-      const first = runSelfHealingLoop({
-        repoRoot: REPO_ROOT,
-        fixturePath: V2_FIXTURE,
-        mode: "replay",
-        ledgerPath,
-      });
-
-      if (alreadyHealed) {
-        expect(first.entry.finalStatus).toBe("HEALTHY_NOOP");
-        expect(first.entry.attempts).toBe(0);
-        expect(first.entry.estimatedCostUsd).toBe(0);
-        expect(evaluateHtmlCoverage(readFileSync(V2_HOLDOUT, "utf8")).healthy).toBe(true);
-        return;
-      }
-
-      expect(first.entry.finalStatus).toBe("PR_READY");
-      expect(first.entry.judgePassed).toBe(true);
-      expect(first.entry.attempts).toBe(1);
-      expect(first.verifications?.every((v) => v.healthy)).toBe(true);
-      expect(first.verifications?.some((v) => v.role === "legacy-v1")).toBe(true);
-      expect(first.verifications?.some((v) => v.role === "unseen-holdout")).toBe(true);
-      expect(first.prTitle).toContain("fix(parser): heal Google SERP DOM drift");
-
-      const duplicate = runSelfHealingLoop({
-        repoRoot: REPO_ROOT,
-        fixturePath: V2_FIXTURE,
-        mode: "replay",
-        ledgerPath,
-      });
-      expect(duplicate.entry.finalStatus).toBe("SKIPPED_DUPLICATE_PR");
-      expect(duplicate.entry.attempts).toBe(0);
-      expect(duplicate.entry.estimatedCostUsd).toBe(0);
-    });
-  });
-
-  it("retries with failure feedback after tamper violation and publishes PR with live budget config", () => {
-    if (evaluateHtmlCoverage(readFileSync(V2_FIXTURE, "utf8")).healthy) {
-      return;
-    }
-
-    withTempLedger((ledgerPath) => {
-      const seenFailures: string[][] = [];
-      const flakyActor: HealingActorAdapter = {
-        name: "flaky-test-actor",
-        run(ctx) {
-          seenFailures.push([...ctx.previousFailures]);
-          if (ctx.attempt === 1) {
-            writeFileSync(path.join(ctx.worktreePath, "tests/parser.test.ts"), "// illegal edit\n", "utf8");
-            return { provider: "flaky-test-actor", estimatedCostUsd: 0.03, notes: "attempt 1 tamper" };
-          }
-          return replayActorAdapter.run(ctx);
+  it("parses claude -p --output-format json and handles unknown model/usage cleanly", () => {
+    const stdout = JSON.stringify({
+      result: "Done",
+      modelUsage: {
+        "claude-sonnet-4-5-20250929": {
+          inputTokens: 4000,
+          cacheCreationInputTokens: 1000,
+          cacheReadInputTokens: 10000,
+          outputTokens: 1000,
         },
-      };
+      },
+    });
+    const parsed = parseClaudeJsonOutput(stdout);
+    expect(parsed.model).toBe("claude-sonnet-4-5-20250929");
+    expect(parsed.usage).toEqual({
+      uncachedInputTokens: 5000,
+      cachedInputTokens: 10000,
+      outputTokens: 1000,
+    });
 
-      const publishedCalls: Array<{ branchName: string; title: string; body: string }> = [];
-      let createdBranch: string | undefined;
+    const cost = calculateUsageCostUsd(parsed.model, parsed.usage);
+    // (5000 * 3.0 + 10000 * 0.3 + 1000 * 15.0) / 1_000_000 = (15000 + 3000 + 15000) / 1_000_000 = 0.033
+    expect(cost.costUsd).toBeCloseTo(0.033, 6);
+
+    expect(calculateUsageCostUsd("unknown-local-model", parsed.usage).costUsd).toBeNull();
+    expect(calculateUsageCostUsd("gpt-5.3-codex", null).costUsd).toBeNull();
+    expect(aggregateModelCalls([]).totalCostUsd).toBe(0);
+  });
+
+  it("extracts concise diagnostics from turn.failed JSONL events and stderr", () => {
+    const turnFailedJsonl = [
+      JSON.stringify({ type: "thread.started", thread_id: "t1" }),
+      JSON.stringify({
+        type: "turn.failed",
+        error: { message: "Model quota exceeded for gpt-5.3-codex" },
+      }),
+    ].join("\n");
+
+    expect(
+      extractCliErrorDiagnostic("codex", {
+        stdout: turnFailedJsonl,
+        stderr: "some verbose warning",
+        message: "Command failed: codex exec ...",
+      }),
+    ).toBe("codex CLI failed: Model quota exceeded for gpt-5.3-codex");
+
+    expect(
+      extractCliErrorDiagnostic("claude", {
+        stdout: "",
+        stderr: "Error: ANTHROPIC_API_KEY is not set",
+        message: "Command failed: claude -p ...",
+      }),
+    ).toBe("claude CLI failed: Error: ANTHROPIC_API_KEY is not set");
+  });
+});
+
+describe("Repair Loop Orchestrator (Run Artifacts, Honest Dedup, Exception Safety)", () => {
+  it("short-circuits blocked, unsupported, and unknown snapshots at $0.00 and writes Run Artifacts", () => {
+    withTempRunDir((runsDir, ledgerPath) => {
+      const blocked = runRepairLoop({
+        repoRoot: REPO_ROOT,
+        fixturePath: V3_BLOCKED,
+        mode: "replay",
+        ledgerPath,
+        runsDir,
+      });
+      expect(blocked.entry.finalStatus).toBe("HALTED_BLOCKED");
+      expect(blocked.entry.estimatedCostUsd).toBe(0);
+      expect(existsSync(path.join(blocked.artifactDir, "result.json"))).toBe(true);
+      expect(existsSync(path.join(blocked.artifactDir, "report.md"))).toBe(true);
+
+      const unsupported = runRepairLoop({
+        repoRoot: REPO_ROOT,
+        fixturePath: V4_UNSUPPORTED,
+        mode: "replay",
+        ledgerPath,
+        runsDir,
+      });
+      expect(unsupported.entry.finalStatus).toBe("HALTED_UNSUPPORTED");
+      expect(unsupported.entry.estimatedCostUsd).toBe(0);
+
+      const unknown = runRepairLoop({
+        repoRoot: REPO_ROOT,
+        fixturePath: V5_UNKNOWN,
+        mode: "replay",
+        ledgerPath,
+        runsDir,
+      });
+      expect(unknown.entry.finalStatus).toBe("HALTED_UNKNOWN");
+      expect(unknown.entry.estimatedCostUsd).toBe(0);
+      expect(existsSync(path.join(unknown.artifactDir, "report.md"))).toBe(true);
+    });
+  });
+
+  it("repairs layout drift in replay mode with $0.00 cost, skipped LLM Judge, durable artifacts, and honest dedup", () => {
+    withTempRunDir((runsDir, ledgerPath) => {
+      // 1. Dry run (does NOT retain branch) -> CANDIDATE_READY, $0.00, llmJudge=skipped
+      const dryRun = runRepairLoop({
+        repoRoot: REPO_ROOT,
+        fixturePath: V2_DRIFT,
+        mode: "replay",
+        ledgerPath,
+        runsDir,
+      });
+
+      expect(dryRun.entry.finalStatus).toBe("CANDIDATE_READY");
+      expect(dryRun.entry.estimatedCostUsd).toBe(0);
+      expect(dryRun.prBody).toContain("Applied model rates:** none (zero model calls)");
+      expect(dryRun.prBody).toContain("Billed model token usage:** none (0 model calls)");
+      expect(dryRun.entry.staticCheckPassed).toBe(true);
+      expect(dryRun.entry.llmJudgeStatus).toBe("skipped");
+      expect(dryRun.entry.branchRetained).toBe(false);
+      expect(dryRun.verifications?.every((v) => v.healthy && v.exactMatch === true)).toBe(true);
+      expect(existsSync(path.join(dryRun.artifactDir, "result.json"))).toBe(true);
+      expect(existsSync(path.join(dryRun.artifactDir, "report.md"))).toBe(true);
+      expect(existsSync(path.join(dryRun.artifactDir, "candidate.patch"))).toBe(true);
+
+      // 2. Discarded dry run must NOT block a subsequent repair!
+      let retainedBranch: string | undefined;
       try {
-        const outcome = runSelfHealingLoop({
+        const keptRun = runRepairLoop({
           repoRoot: REPO_ROOT,
-          fixturePath: V2_FIXTURE,
+          fixturePath: V2_DRIFT,
           mode: "replay",
-          maxRetries: 3,
-          maxCostUsd: 0.5,
-          openPr: true,
+          keepBranch: true,
           ledgerPath,
-          actor: flakyActor,
-          prPublisher: {
-            publish(input) {
-              publishedCalls.push({ branchName: input.branchName, title: input.title, body: input.body });
-              return "https://github.com/example/parser-heal-loop/pull/99";
-            },
-          },
+          runsDir,
         });
-        createdBranch = outcome.entry.branchName;
+        retainedBranch = keptRun.entry.branchName;
+        expect(keptRun.entry.finalStatus).toBe("CANDIDATE_READY");
+        expect(keptRun.entry.branchRetained).toBe(true);
 
-        expect(outcome.entry.finalStatus).toBe("PR_OPENED");
-        expect(outcome.entry.attempts).toBe(2);
-        expect(outcome.entry.prUrl).toBe("https://github.com/example/parser-heal-loop/pull/99");
-        expect(seenFailures[1]?.[0]).toContain("Write-scope violation");
-        expect(publishedCalls).toHaveLength(1);
-        expect(outcome.prBody).toContain("max 3");
-        expect(outcome.prBody).toContain("cap `$0.50`");
+        // 3. Now that a retained branch actually exists, dedup SHOULD skip!
+        const duplicate = runRepairLoop({
+          repoRoot: REPO_ROOT,
+          fixturePath: V2_DRIFT,
+          mode: "replay",
+          ledgerPath,
+          runsDir,
+        });
+        expect(duplicate.entry.finalStatus).toBe("SKIPPED_DUPLICATE");
+        expect(duplicate.entry.attempts).toBe(0);
       } finally {
-        if (createdBranch) {
+        if (retainedBranch) {
           try {
-            execFileSync("git", ["branch", "-D", createdBranch], { cwd: REPO_ROOT, stdio: "ignore" });
+            execFileSync("git", ["branch", "-D", retainedBranch], {
+              cwd: REPO_ROOT,
+              stdio: "ignore",
+            });
           } catch {
-            // Ignore cleanup if branch was already removed.
+            // Ignore cleanup if already absent.
           }
         }
       }
     });
   });
 
-  it("escalates fail-closed when budget ceiling is exceeded without opening a PR", () => {
-    if (evaluateHtmlCoverage(readFileSync(V2_FIXTURE, "utf8")).healthy) {
-      return;
-    }
-
-    withTempLedger((ledgerPath) => {
-      const expensiveNoopActor: HealingActorAdapter = {
-        name: "expensive-actor",
-        run() {
-          return { provider: "expensive-actor", estimatedCostUsd: 0.15, notes: "no changes" };
+  it("retries after write-scope violation, runs live Patch Judge, and publishes Draft PR", () => {
+    withTempRunDir((runsDir, ledgerPath) => {
+      const seenFailures: string[][] = [];
+      const flakyAgent: RepairAgentAdapter = {
+        name: "mock-codex",
+        run(ctx) {
+          seenFailures.push([...ctx.previousFailures]);
+          if (ctx.attempt === 1) {
+            writeFileSync(
+              path.join(ctx.workspacePath, "tests/parser.test.ts"),
+              "// illegal\n",
+              "utf8",
+            );
+            return {
+              provider: "mock-codex",
+              model: "gpt-5.3-codex",
+              usage: { uncachedInputTokens: 1000, cachedInputTokens: 0, outputTokens: 200 },
+              costUsd: 0.00455,
+              rateKey: "gpt-5.3-codex",
+              rate: MODEL_RATES_USD_PER_MILLION["gpt-5.3-codex"] ?? null,
+              notes: "attempt 1 tamper",
+            };
+          }
+          replayRepairAgentAdapter.run(ctx);
+          return {
+            provider: "mock-codex",
+            model: "gpt-5.3-codex",
+            usage: { uncachedInputTokens: 2000, cachedInputTokens: 1000, outputTokens: 400 },
+            costUsd: 0.009275,
+            rateKey: "gpt-5.3-codex",
+            rate: MODEL_RATES_USD_PER_MILLION["gpt-5.3-codex"] ?? null,
+            notes: "attempt 2 valid patch",
+          };
         },
       };
 
-      const outcome = runSelfHealingLoop({
+      const passingJudge: LlmJudgeAdapter = {
+        name: "mock-judge",
+        audit(prompt) {
+          expect(prompt).toContain("UPDATED src/parser/selectors.ts:");
+          expect(prompt).toContain("EXTRACTION CONTRACT src/schema/google-serp.ts:");
+          return {
+            rawOutput: makeValidJudgeJson(true),
+            model: "gpt-5.3-codex",
+            usage: { uncachedInputTokens: 1500, cachedInputTokens: 0, outputTokens: 150 },
+            costUsd: 0.004725,
+            rateKey: "gpt-5.3-codex",
+            rate: MODEL_RATES_USD_PER_MILLION["gpt-5.3-codex"] ?? null,
+          };
+        },
+      };
+
+      withCommittedRepoCopy((tmpRepo) => {
+        // Uncommitted dirty file must NOT leak into the pushed PR branch.
+        writeFileSync(path.join(tmpRepo, "dirty-uncommitted.txt"), "do not leak\n", "utf8");
+
+        const outcome = runRepairLoop({
+          repoRoot: tmpRepo,
+          fixturePath: path.join(tmpRepo, "fixtures/scenarios/google-v2-layout-drift.html"),
+          mode: "codex",
+          maxRetries: 3,
+          maxCostUsd: 0.5,
+          openPr: true,
+          ledgerPath,
+          runsDir,
+          repairAgent: flakyAgent,
+          llmJudge: passingJudge,
+          prPublisher: {
+            publish() {
+              return "https://github.com/example/parser-heal-loop/pull/42";
+            },
+          },
+        });
+        const createdBranch = outcome.entry.branchName;
+
+        expect(outcome.entry.finalStatus).toBe("PR_OPENED");
+        expect(outcome.entry.attempts).toBe(2);
+        expect(outcome.entry.llmJudgeStatus).toBe("pass");
+        expect(outcome.entry.estimatedCostUsd).toBeCloseTo(0.01855, 5);
+        expect(seenFailures[1]?.[0]).toContain("Write-scope violation");
+        expect(outcome.prBody).toContain("Applied model rates:");
+        expect(outcome.prBody).toContain(
+          "`gpt-5.3-codex` ($1.75 in / $0.175 cached / $14 out per 1M)",
+        );
+        const resultJson = JSON.parse(
+          readFileSync(path.join(outcome.artifactDir, "result.json"), "utf8"),
+        ) as { costSummary: { calls: Array<{ rate: unknown }> } };
+        expect(resultJson.costSummary.calls[0]?.rate).toEqual(
+          MODEL_RATES_USD_PER_MILLION["gpt-5.3-codex"],
+        );
+        if (createdBranch) {
+          const branchFiles = execFileSync("git", ["ls-tree", "-r", "--name-only", createdBranch], {
+            cwd: tmpRepo,
+            encoding: "utf8",
+          });
+          expect(branchFiles).not.toContain("dirty-uncommitted.txt");
+        }
+      });
+    });
+  });
+
+  it("catches Repair Agent and PR publisher exceptions cleanly and persists escalation Run Artifacts", () => {
+    withTempRunDir((runsDir, ledgerPath) => {
+      const crashingAgent: RepairAgentAdapter = {
+        name: "crashing-agent",
+        run() {
+          throw new Error("spawn codex ENOENT");
+        },
+      };
+
+      const crashedOutcome = runRepairLoop({
         repoRoot: REPO_ROOT,
-        fixturePath: V2_FIXTURE,
-        mode: "replay",
-        maxRetries: 3,
-        maxCostUsd: 0.1,
+        fixturePath: V2_DRIFT,
+        mode: "codex",
+        maxRetries: 1,
         ledgerPath,
-        actor: expensiveNoopActor,
+        runsDir,
+        repairAgent: crashingAgent,
+        llmJudge: null,
       });
 
-      expect(outcome.entry.finalStatus).toBe("ESCALATED_FAIL_CLOSED");
-      expect(outcome.entry.attempts).toBe(1);
-      expect(outcome.escalationReport).toContain("Budget ceiling $0.10 reached");
+      expect(crashedOutcome.entry.finalStatus).toBe("ESCALATED_FAIL_CLOSED");
+      expect(crashedOutcome.escalationReport).toContain("spawn codex ENOENT");
+      expect(existsSync(path.join(crashedOutcome.artifactDir, "result.json"))).toBe(true);
+      expect(existsSync(path.join(crashedOutcome.artifactDir, "report.md"))).toBe(true);
+
+      // Also verify publisher failure is caught fail-closed
+      withCommittedRepoCopy((tmpRepo) => {
+        const publishFail = runRepairLoop({
+          repoRoot: tmpRepo,
+          fixturePath: path.join(tmpRepo, "fixtures/scenarios/google-v2-layout-drift.html"),
+          mode: "replay",
+          openPr: true,
+          ledgerPath,
+          runsDir,
+          prPublisher: {
+            publish() {
+              throw new Error("gh auth login required");
+            },
+          },
+        });
+        expect(publishFail.entry.finalStatus).toBe("ESCALATED_FAIL_CLOSED");
+        expect(publishFail.escalationReport).toContain("gh auth login required");
+        expect(existsSync(path.join(publishFail.artifactDir, "candidate.patch"))).toBe(true);
+      });
     });
+  });
+  it("reports unavailable usage and unlisted model rates explicitly rather than as zero calls", () => {
+    withTempRunDir((runsDir, ledgerPath) => {
+      const noUsageAgent: RepairAgentAdapter = {
+        name: "mock-codex",
+        run(ctx) {
+          replayRepairAgentAdapter.run(ctx);
+          return {
+            provider: "mock-codex",
+            model: "custom-unlisted-model",
+            usage: null,
+            costUsd: null,
+            rateKey: null,
+            rate: null,
+            notes: "valid patch without usage",
+          };
+        },
+      };
+
+      const outcome = runRepairLoop({
+        repoRoot: REPO_ROOT,
+        fixturePath: V2_DRIFT,
+        mode: "codex",
+        ledgerPath,
+        runsDir,
+        repairAgent: noUsageAgent,
+        llmJudge: null,
+      });
+
+      expect(outcome.entry.finalStatus).toBe("CANDIDATE_READY");
+      expect(outcome.entry.estimatedCostUsd).toBeNull();
+      expect(outcome.prBody).toContain("Billed model token usage:** unknown (usage unavailable)");
+      expect(outcome.prBody).not.toContain("none (0 model calls)");
+      expect(outcome.prBody).toContain("Applied model rates:** unknown (unlisted model rate)");
+    });
+
+    const partialSummary = aggregateModelCalls([
+      {
+        role: "repair-agent",
+        provider: "codex",
+        model: "gpt-5.3-codex",
+        usage: { uncachedInputTokens: 100, cachedInputTokens: 50, outputTokens: 25 },
+        costUsd: 0.000534,
+        rateKey: "gpt-5.3-codex",
+        rate: MODEL_RATES_USD_PER_MILLION["gpt-5.3-codex"] ?? null,
+      },
+      {
+        role: "patch-judge",
+        provider: "codex",
+        model: "unlisted-model",
+        usage: null,
+        costUsd: null,
+        rateKey: null,
+        rate: null,
+      },
+    ]);
+    expect(formatTokenUsageLine(partialSummary)).toBe(
+      "uncached_input=100, cached_input=50, output=25 (partial; usage unavailable for 1 call)",
+    );
+    expect(formatAppliedRatesLine(partialSummary)).toContain("`gpt-5.3-codex`");
+    expect(formatAppliedRatesLine(partialSummary)).toContain(
+      "unknown (unlisted model rate for 1 call)",
+    );
+  });
+
+  it("checks live PR state for PR_OPENED deduplication so closed/merged PRs do not block new repairs", () => {
+    withTempRunDir((_runsDir, ledgerPath) => {
+      writeFileSync(
+        ledgerPath,
+        `${JSON.stringify({
+          runId: "abcd1234",
+          timestamp: "2026-01-01T00:00:00.000Z",
+          fixture: "google-v2-layout-drift.html",
+          mode: "codex",
+          verdict: "drift",
+          driftSignature: "sig-deadbeef",
+          rawChars: 1000,
+          prunedChars: 400,
+          approxContextTokensBefore: 250,
+          approxContextTokensAfter: 100,
+          contextReductionPct: 60,
+          attempts: 1,
+          modelsUsed: ["gpt-5.3-codex"],
+          uncachedInputTokens: 100,
+          cachedInputTokens: 0,
+          outputTokens: 50,
+          estimatedCostUsd: 0.001,
+          staticCheckPassed: true,
+          llmJudgeStatus: "pass",
+          finalStatus: "PR_OPENED",
+          branchName: "repair/google-serp-sig-deadbeef",
+          branchRetained: true,
+          prUrl: "https://github.com/example/parser-heal-loop/pull/99",
+          artifactDir: "/tmp/abcd1234",
+          summary: "Opened Draft PR",
+        })}\n`,
+        "utf8",
+      );
+
+      expect(hasActiveDriftSignature(REPO_ROOT, ledgerPath, "sig-deadbeef", () => true)).toBe(true);
+      expect(hasActiveDriftSignature(REPO_ROOT, ledgerPath, "sig-deadbeef", () => false)).toBe(
+        false,
+      );
+    });
+  });
+
+  it("branches from committed HEAD when baseRef='HEAD' so dirty working-tree files cannot leak into PR branches", () => {
+    const tmpRepo = mkdtempSync(path.join(os.tmpdir(), "parser-sandbox-dirty-test-"));
+    try {
+      execFileSync("git", ["init"], { cwd: tmpRepo, stdio: "ignore" });
+      execFileSync("git", ["config", "user.name", "Test User"], { cwd: tmpRepo, stdio: "ignore" });
+      execFileSync("git", ["config", "user.email", "test@example.com"], {
+        cwd: tmpRepo,
+        stdio: "ignore",
+      });
+      mkdirSync(path.join(tmpRepo, "src/parser"), { recursive: true });
+      writeFileSync(path.join(tmpRepo, "src/parser/selectors.ts"), "export const v = 1;\n", "utf8");
+      execFileSync("git", ["add", "-A"], { cwd: tmpRepo, stdio: "ignore" });
+      execFileSync("git", ["commit", "-m", "initial"], { cwd: tmpRepo, stdio: "ignore" });
+
+      // Introduce an uncommitted dirty file in the working tree.
+      writeFileSync(path.join(tmpRepo, "dirty-uncommitted.txt"), "secret local draft\n", "utf8");
+
+      const prSandbox = createPatchSandbox(tmpRepo, "repair/from-head", { baseRef: "HEAD" });
+      try {
+        expect(existsSync(path.join(prSandbox.worktreePath, "dirty-uncommitted.txt"))).toBe(false);
+      } finally {
+        prSandbox.cleanup(true);
+      }
+
+      const localSandbox = createPatchSandbox(tmpRepo, "repair/from-worktree");
+      try {
+        expect(existsSync(path.join(localSandbox.worktreePath, "dirty-uncommitted.txt"))).toBe(
+          true,
+        );
+      } finally {
+        localSandbox.cleanup(true);
+      }
+    } finally {
+      rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Two-Step Eval Case Promotion & CLI Argument Validation", () => {
+  it("requires an existing draft before --confirm-reviewed and promotes only after draft review", () => {
+    const tmpRepo = mkdtempSync(path.join(os.tmpdir(), "parser-promote-test-"));
+    try {
+      expect(() =>
+        promoteEvalCase({
+          repoRoot: tmpRepo,
+          htmlPath: V1_HEALTHY,
+          name: "sample-case",
+          confirmReviewed: true,
+        }),
+      ).toThrow(/before a reviewed draft exists/);
+      expect(existsSync(path.join(tmpRepo, "evals/promoted/sample-case.expected.json"))).toBe(
+        false,
+      );
+      expect(existsSync(path.join(tmpRepo, "evals/promoted/sample-case.html"))).toBe(false);
+
+      const draftRes = promoteEvalCase({
+        repoRoot: tmpRepo,
+        htmlPath: V1_HEALTHY,
+        name: "sample-case",
+        confirmReviewed: false,
+      });
+      expect(draftRes.status).toBe("draft-created");
+      expect(draftRes.jsonDest.endsWith("sample-case.draft.expected.json")).toBe(true);
+      expect(existsSync(draftRes.jsonDest)).toBe(true);
+      expect(existsSync(path.join(tmpRepo, "evals/promoted/sample-case.expected.json"))).toBe(
+        false,
+      );
+
+      const promotedRes = promoteEvalCase({
+        repoRoot: tmpRepo,
+        htmlPath: V1_HEALTHY,
+        name: "sample-case",
+        confirmReviewed: true,
+      });
+      expect(promotedRes.status).toBe("promoted");
+      expect(promotedRes.jsonDest.endsWith("sample-case.expected.json")).toBe(true);
+      expect(existsSync(promotedRes.jsonDest)).toBe(true);
+      expect(existsSync(draftRes.jsonDest)).toBe(false);
+    } finally {
+      rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
+
+  it("validates CLI arguments strictly and rejects invalid flags or values", () => {
+    expect(() => parseCliArgs(["--unknown-flag"])).toThrow(/Unknown argument/);
+    expect(() => parseCliArgs(["--mode", "invalid"])).toThrow(/Invalid --mode/);
+    expect(() => parseCliArgs(["--max-retries", "0"])).toThrow(/Invalid --max-retries/);
+    expect(() => parseCliArgs(["--max-cost-usd", "-1"])).toThrow(/Invalid --max-cost-usd/);
+    expect(() => parseCliArgs(["--fixture"])).toThrow(/Missing value/);
+
+    const valid = parseCliArgs([
+      "--fixture",
+      "fixtures/scenarios/google-v2-layout-drift.html",
+      "--mode",
+      "codex",
+      "--model",
+      "gpt-5.3-codex",
+      "--judge-model",
+      "gpt-5.4",
+      "--max-retries",
+      "3",
+      "--max-cost-usd",
+      "0.5",
+      "--open-pr",
+    ]);
+    expect(valid.mode).toBe("codex");
+    expect(valid.model).toBe("gpt-5.3-codex");
+    expect(valid.judgeModel).toBe("gpt-5.4");
+    expect(valid.maxRetries).toBe(3);
+    expect(valid.maxCostUsd).toBe(0.5);
+    expect(valid.openPr).toBe(true);
   });
 });

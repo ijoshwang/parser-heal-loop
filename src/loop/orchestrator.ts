@@ -1,48 +1,76 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import { aggregateModelCalls, type CostSummary, type ModelCallRecord } from "./cost";
 import {
   createRunHandoff,
-  hasActiveDriftSignature,
+  type LoopFinalStatus,
   type PrPublisher,
+  type PrStatusChecker,
   type RunLedgerEntry,
-} from "./handoff.js";
-import { auditPatchDiff, type JudgeVerdict } from "./judge.js";
+} from "./handoff";
+import { auditPatchDiff, type PatchAuditVerdict } from "./judge";
 import {
   createProviderAdapters,
-  type HealingActorAdapter,
   type LlmJudgeAdapter,
   type ProviderMode,
-} from "./providers.js";
-import { createPatchSandbox, type FixtureVerification } from "./sandbox.js";
-import { triageSerpHtml, type SerpTriageResult } from "./triage.js";
+  type RepairAgentAdapter,
+} from "./providers";
+import { createPatchSandbox, type FixtureVerification } from "./sandbox";
+import { type SerpTriageResult, triageSerpHtml } from "./triage";
 
 export interface LoopOptions {
   repoRoot: string;
   fixturePath: string;
   mode: ProviderMode;
+  model?: string;
+  judgeModel?: string;
+  timeoutMs?: number;
   maxRetries?: number;
   maxCostUsd?: number;
   ledgerPath?: string;
+  runsDir?: string;
   ignoreDedup?: boolean;
   openPr?: boolean;
   keepBranch?: boolean;
-  actor?: HealingActorAdapter;
+  repairAgent?: RepairAgentAdapter;
   llmJudge?: LlmJudgeAdapter | null;
   prPublisher?: PrPublisher;
+  isPrOpen?: PrStatusChecker;
 }
 
 export interface LoopRunOutcome {
   entry: RunLedgerEntry;
   triage: SerpTriageResult;
   verifications?: FixtureVerification[];
-  judge?: JudgeVerdict;
+  audit?: PatchAuditVerdict;
+  costSummary?: CostSummary;
+  artifactDir: string;
   prTitle?: string;
   prBody?: string;
   escalationReport?: string;
 }
 
-export function runSelfHealingLoop(options: LoopOptions): LoopRunOutcome {
+function summarizeVerifications(verifications: FixtureVerification[]): string {
+  return verifications
+    .map((v) => {
+      const exact = v.exactMatch === null ? "n/a" : v.exactMatch ? "exact-match" : "MISMATCH";
+      return `- ${v.name} (${v.role}): ${v.healthy ? "PASS" : "FAIL"}, expected=${exact}, organic=${v.organicCount}, cleanLinks=${Math.round(v.cleanLinkRate * 100)}%, aiOverview=${v.aiOverviewExtracted}, nextUrl=${v.paginationNextPresent}`;
+    })
+    .join("\n");
+}
+
+function haltStatusForVerdict(verdict: SerpTriageResult["verdict"]): LoopFinalStatus {
+  if (verdict === "blocked") {
+    return "HALTED_BLOCKED";
+  }
+  if (verdict === "unsupported") {
+    return "HALTED_UNSUPPORTED";
+  }
+  return "HALTED_UNKNOWN";
+}
+
+export function runRepairLoop(options: LoopOptions): LoopRunOutcome {
   const maxRetries = options.maxRetries ?? 2;
   const maxCostUsd = options.maxCostUsd ?? 0.25;
   const ledgerPath = options.ledgerPath ?? path.join(options.repoRoot, "runs/ledger.local.jsonl");
@@ -52,6 +80,7 @@ export function runSelfHealingLoop(options: LoopOptions): LoopRunOutcome {
   const handoff = createRunHandoff({
     repoRoot: options.repoRoot,
     ledgerPath,
+    runsDir: options.runsDir,
     runId: randomUUID().slice(0, 8),
     timestamp: new Date().toISOString(),
     fixtureName,
@@ -59,6 +88,7 @@ export function runSelfHealingLoop(options: LoopOptions): LoopRunOutcome {
     maxRetries,
     maxCostUsd,
     publisher: options.prPublisher,
+    isPrOpen: options.isPrOpen,
   });
 
   const rawHtml = readFileSync(fixtureAbsPath, "utf8");
@@ -68,99 +98,146 @@ export function runSelfHealingLoop(options: LoopOptions): LoopRunOutcome {
     const entry = handoff.recordNoop(
       triage,
       "HEALTHY_NOOP",
-      "Parser coverage healthy; zero LLM tokens spent.",
+      "Extraction Contract healthy; zero model calls.",
     );
-    return { entry, triage };
+    return { entry, triage, artifactDir: handoff.artifactDir };
   }
 
-  if (triage.action === "escalate-ops") {
-    const status =
-      triage.classification === "ANTI_BOT_BLOCK" ? "HALTED_ANTI_BOT" : "HALTED_ENCRYPTED_REDIRECT";
+  if (triage.action === "escalate") {
+    const status = haltStatusForVerdict(triage.verdict);
     const entry = handoff.recordNoop(
       triage,
       status,
       `Circuit breaker halted (${triage.routeTo}): ${triage.reasons[0]}`,
     );
-    return { entry, triage };
+    return { entry, triage, artifactDir: handoff.artifactDir };
   }
 
   const { coverage, pruned } = triage;
-  if (!options.ignoreDedup && hasActiveDriftSignature(ledgerPath, coverage.driftSignature)) {
+  if (!options.ignoreDedup && handoff.hasActiveCandidate(coverage.driftSignature)) {
     const entry = handoff.recordNoop(
       triage,
-      "SKIPPED_DUPLICATE_PR",
-      `Active PR already recorded for drift signature ${coverage.driftSignature}; skipped duplicate run.`,
+      "SKIPPED_DUPLICATE",
+      `Active PR or retained branch already exists for drift signature ${coverage.driftSignature}; skipped duplicate repair.`,
     );
-    return { entry, triage };
+    return { entry, triage, artifactDir: handoff.artifactDir };
   }
 
-  const defaults = createProviderAdapters(options.mode);
-  const actor = options.actor ?? defaults.actor;
+  const defaults = createProviderAdapters(options.mode, {
+    model: options.model,
+    judgeModel: options.judgeModel,
+    timeoutMs: options.timeoutMs,
+  });
+  const repairAgent = options.repairAgent ?? defaults.repairAgent;
   const llmJudge = options.llmJudge !== undefined ? options.llmJudge : defaults.llmJudge;
 
-  const branchName = `heal/google-serp-${coverage.driftSignature}`;
-  const sandbox = createPatchSandbox(options.repoRoot, branchName);
+  const branchName = `repair/google-serp-${coverage.driftSignature}`;
+  const sandbox = createPatchSandbox(options.repoRoot, branchName, {
+    baseRef: options.openPr ? "HEAD" : undefined,
+  });
   const rubricPath = path.join(options.repoRoot, "evals/judge-rubric.md");
 
-  let totalCostUsd = 0;
+  const modelCalls: ModelCallRecord[] = [];
   let attempts = 0;
   let failureHistory: string[] = [];
-  let lastJudge: JudgeVerdict | undefined;
+  let lastAudit: PatchAuditVerdict | undefined;
   let lastVerifications: FixtureVerification[] = [];
   let changedFiles: string[] = [];
+  let lastDiff = "";
   let succeeded = false;
+  let branchRetained = false;
 
   try {
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
-      if (totalCostUsd >= maxCostUsd) {
-        failureHistory.push(`Budget ceiling $${maxCostUsd.toFixed(2)} reached before attempt ${attempt}`);
+      const preAttemptCost = aggregateModelCalls(modelCalls);
+      if (preAttemptCost.knownCostUsd >= maxCostUsd) {
+        failureHistory.push(
+          `Pre-attempt cost ceiling $${maxCostUsd.toFixed(2)} reached (known cost $${preAttemptCost.knownCostUsd.toFixed(4)}) before attempt ${attempt}`,
+        );
         break;
       }
 
       attempts = attempt;
       sandbox.reset();
 
-      const actorRes = actor.run({
-        worktreePath: sandbox.worktreePath,
-        prunedHtml: pruned?.prunedHtml ?? rawHtml,
-        violations: coverage.violations,
-        previousFailures: failureHistory,
-        attempt,
-      });
-      totalCostUsd = Number((totalCostUsd + actorRes.estimatedCostUsd).toFixed(4));
+      let agentRes: ReturnType<RepairAgentAdapter["run"]>;
+      try {
+        agentRes = repairAgent.run({
+          workspacePath: sandbox.stagePath,
+          prunedHtml: pruned?.prunedHtml ?? rawHtml,
+          violations: coverage.violations,
+          previousFailures: failureHistory,
+          attempt,
+        });
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        failureHistory = [`Repair Agent runtime error on attempt ${attempt}: ${detail}`];
+        continue;
+      }
 
-      // Gate 1: Parser-only write-scope check and full unified diff capture (including untracked files).
+      if (agentRes.provider !== "replay") {
+        modelCalls.push({
+          role: "repair-agent",
+          provider: agentRes.provider,
+          model: agentRes.model,
+          usage: agentRes.usage,
+          costUsd: agentRes.costUsd,
+          rateKey: agentRes.rateKey,
+          rate: agentRes.rate,
+        });
+      }
+
+      // Gate 1: Write-scope enforcement on staged workspace & sync into git worktree.
       const inspection = sandbox.inspectChanges();
       changedFiles = inspection.changedFiles;
+      lastDiff = inspection.diff;
       if (!inspection.allowed) {
         failureHistory = inspection.violations;
         continue;
       }
 
-      // Gate 2: Deterministic oracle (tsc + Vitest + legacy v1 + drifted v2 + unseen hold-out).
+      // Gate 2: Deterministic Verification (tsc + Vitest + exact expected outputs across baseline/target/holdout/promoted).
       const verification = sandbox.verify(fixtureAbsPath);
       lastVerifications = verification.verifications;
       if (!verification.passed) {
-        failureHistory = [verification.error ?? "Deterministic verification failed"];
+        failureHistory = [verification.error ?? "Deterministic Verification failed"];
         continue;
       }
 
-      // Gate 3: Independent adversarial diff Judge (static pre-gate + optional fresh-context LLM).
-      const targetAfter = verification.verifications.find((v) => v.role === "drifted-target");
-      const judge = auditPatchDiff({
+      // Gate 3: Static diff pre-check + Fresh-context Patch Judge (live mode).
+      const sourceFiles = sandbox.readReviewContext();
+      const audit = auditPatchDiff({
         rubricPath,
         diff: inspection.diff,
-        beforeSummary: `organic=${coverage.organicCount}, cleanLinks=${Math.round(coverage.cleanLinkRate * 100)}%, aiOverview=${coverage.aiOverviewExtracted}`,
-        afterSummary: `organic=${targetAfter?.organicCount ?? 0}, cleanLinks=${Math.round((targetAfter?.cleanLinkRate ?? 0) * 100)}%, aiOverview=${targetAfter?.aiOverviewExtracted ?? false}`,
+        sourceFiles,
+        verificationSummary: summarizeVerifications(verification.verifications),
         llmJudge,
+        skipReason: options.mode === "replay" ? "replay mode (no live LLM invoked)" : undefined,
       });
-      totalCostUsd = Number((totalCostUsd + judge.estimatedCostUsd).toFixed(4));
-      lastJudge = judge;
+      if (audit.llmJudge.status === "evaluated") {
+        modelCalls.push({
+          role: "patch-judge",
+          provider: audit.llmJudge.provider,
+          model: audit.llmJudge.model,
+          usage: audit.llmJudge.usage,
+          costUsd: audit.llmJudge.costUsd,
+          rateKey: audit.llmJudge.rateKey,
+          rate: audit.llmJudge.rate,
+        });
+      }
+      lastAudit = audit;
 
-      if (!judge.passed) {
-        failureHistory = judge.criteria
+      if (!audit.passed) {
+        const failedStatic = audit.staticDiffCheck.criteria
           .filter((c) => !c.passed)
-          .map((c) => `Judge FAIL (${c.criterion}): ${c.reason}`);
+          .map((c) => `Static Check FAIL (${c.criterion}): ${c.reason}`);
+        const failedLlm =
+          audit.llmJudge.status === "evaluated"
+            ? audit.llmJudge.criteria
+                .filter((c) => !c.passed)
+                .map((c) => `Patch Judge FAIL (${c.criterion}): ${c.reason}`)
+            : [];
+        failureHistory = [...failedStatic, ...failedLlm];
         continue;
       }
 
@@ -168,49 +245,85 @@ export function runSelfHealingLoop(options: LoopOptions): LoopRunOutcome {
       break;
     }
 
-    if (!succeeded || !lastJudge) {
+    const costSummary = aggregateModelCalls(modelCalls);
+
+    if (!succeeded || !lastAudit) {
       const { entry, escalationReport } = handoff.recordEscalation({
         triage,
         attempts,
-        estimatedCostUsd: totalCostUsd,
-        failures: failureHistory,
-        judge: lastJudge,
+        costSummary,
+        failures:
+          failureHistory.length > 0 ? failureHistory : ["Repair failed without diagnostic detail"],
+        verifications: lastVerifications,
+        changedFiles,
+        diff: lastDiff,
+        audit: lastAudit,
       });
       return {
         entry,
         triage,
         verifications: lastVerifications,
-        judge: lastJudge,
+        audit: lastAudit,
+        costSummary,
+        artifactDir: handoff.artifactDir,
         escalationReport,
       };
     }
 
-    const { entry, prTitle, prBody } = handoff.recordHealed({
-      triage,
-      branchName,
-      attempts,
-      estimatedCostUsd: totalCostUsd,
-      verifications: lastVerifications,
-      changedFiles,
-      judge: lastJudge,
-      openPr: Boolean(options.openPr),
-      onBeforePublish:
-        options.openPr || options.keepBranch
-          ? (title) => {
-              sandbox.commit(changedFiles, title);
-            }
-          : undefined,
-    });
+    const shouldRetainBranch = Boolean(options.openPr || options.keepBranch);
+    try {
+      if (shouldRetainBranch) {
+        const commitTitle = handoff.buildCandidateTitle(coverage.driftSignature);
+        sandbox.commit(changedFiles, commitTitle);
+        branchRetained = true;
+      }
 
-    return {
-      entry,
-      triage,
-      verifications: lastVerifications,
-      judge: lastJudge,
-      prTitle,
-      prBody,
-    };
+      const { entry, prTitle, prBody } = handoff.recordCandidate({
+        triage,
+        branchName,
+        branchRetained: shouldRetainBranch,
+        attempts,
+        costSummary,
+        verifications: lastVerifications,
+        changedFiles,
+        diff: lastDiff,
+        audit: lastAudit,
+        openPr: Boolean(options.openPr),
+      });
+
+      return {
+        entry,
+        triage,
+        verifications: lastVerifications,
+        audit: lastAudit,
+        costSummary,
+        artifactDir: handoff.artifactDir,
+        prTitle,
+        prBody,
+      };
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      const { entry, escalationReport } = handoff.recordEscalation({
+        triage,
+        attempts,
+        costSummary,
+        failures: [`Commit or Draft PR publish failed: ${detail}`],
+        verifications: lastVerifications,
+        changedFiles,
+        diff: lastDiff,
+        audit: lastAudit,
+      });
+      return {
+        entry,
+        triage,
+        verifications: lastVerifications,
+        audit: lastAudit,
+        costSummary,
+        artifactDir: handoff.artifactDir,
+        escalationReport,
+      };
+    }
   } finally {
-    sandbox.cleanup(!(options.openPr || options.keepBranch));
+    sandbox.cleanup(!branchRetained);
   }
 }

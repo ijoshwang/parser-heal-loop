@@ -1,0 +1,66 @@
+name: Parser Repair Loop
+
+# Manual workflow_dispatch entrypoint.
+# - `replay` mode exercises the full isolation, verification, and artifact pipeline offline at $0.00.
+# - `codex` / `claude` modes require the corresponding CLI and credentials configured in the runner.
+on:
+  workflow_dispatch:
+    inputs:
+      fixture:
+        description: "SERP Snapshot HTML path to inspect"
+        required: true
+        default: "fixtures/scenarios/google-v2-layout-drift.html"
+      mode:
+        description: "Run mode (replay runs offline; codex/claude invoke live coding agents)"
+        required: true
+        type: choice
+        default: "replay"
+        options:
+          - replay
+          - codex
+          - claude
+      model:
+        description: "Optional Repair Agent model override (live modes only)"
+        required: false
+        default: ""
+      judge_model:
+        description: "Optional Patch Judge model override (live modes only)"
+        required: false
+        default: ""
+      open_pr:
+        description: "Open a Draft PR when verification and patch review pass"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  repair:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Run parser repair loop
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -- --fixture "${{ inputs.fixture }}" --mode "${{ inputs.mode }}" --ignore-dedup
+          if [ -n "${{ inputs.model }}" ]; then
+            set -- "$@" --model "${{ inputs.model }}"
+          fi
+          if [ -n "${{ inputs.judge_model }}" ]; then
+            set -- "$@" --judge-model "${{ inputs.judge_model }}"
+          fi
+          if [ "${{ inputs.open_pr }}" = "true" ]; then
+            set -- "$@" --open-pr
+          fi
+          npm run loop:run -- "$@"
