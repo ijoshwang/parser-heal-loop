@@ -308,7 +308,37 @@ export function formatAppliedRatesLine(costSummary: CostSummary): string {
   return formatted.join("; ");
 }
 
+/** Render the repo-local PR skill's template without another model invocation. */
+function renderPrSkill(repoRoot: string, sections: Record<string, string>): string {
+  const skillPath = path.join(repoRoot, ".agents/skills/pr/SKILL.md");
+  const skill = readFileSync(skillPath, "utf8");
+  const template = skill.match(/^```markdown\r?\n([\s\S]*?)^```[ \t]*$/m)?.[1];
+  if (!template) {
+    throw new Error("PR skill must contain a fenced markdown body template");
+  }
+  for (const name of Object.keys(sections)) {
+    if (template.split(`{{${name}}}`).length !== 2) {
+      throw new Error(`PR skill template must include {{${name}}} exactly once`);
+    }
+  }
+  const rendered = template.replace(/\{\{([^{}]+)\}\}/g, (_slot, name: string) => {
+    if (!Object.hasOwn(sections, name)) {
+      throw new Error(`Unknown PR skill template slot: ${name}`);
+    }
+    return sections[name] ?? "";
+  });
+  return `${rendered.trim()}\n`;
+}
+
+function fencedCode(content: string, language: string): string {
+  const longest = Math.max(2, ...(content.match(/`+/g) ?? []).map((run) => run.length));
+  const fence = "`".repeat(longest + 1);
+  return `${fence}${language}\n${content.trimEnd()}\n${fence}`;
+}
+
 function buildCandidateReportMarkdown(input: {
+  repoRoot: string;
+  diff: string;
   runId: string;
   fixtureName: string;
   driftSignature: string;
@@ -364,32 +394,72 @@ function buildCandidateReportMarkdown(input: {
       ? "> **Mode notice (`replay`):** Executed offline with the deterministic replay patch. No live **Repair Agent** or LLM **Patch Judge** was invoked (`$0.00`)."
       : `> **Mode notice (\`${input.mode}\`):** Executed live (${modelsLine}). Human review and merge remain mandatory.`;
 
-  return `## Summary
+  const exactCount = input.verifications.filter((v) => v.exactMatch === true).length;
+  const missingExpected = input.verifications.filter((v) => v.exactMatch === null).length;
+  const llmStatus = summarizeLlmJudgeStatus(input.audit) ?? "not recorded";
+  const extractionLine = (result: FixtureVerification | CoverageReport | undefined): string =>
+    result
+      ? `${result.organicCount} Organic Results; ${pct(result.cleanLinkRate)} clean URLs; AI Overview ${result.aiOverviewExtracted ? "present" : "absent"}; next_url ${result.paginationNextPresent ? "present" : "absent"}.`
+      : "not recorded (no target verification result)";
+  const flow = [
+    "SERP Snapshot -> Layout Drift",
+    `  -> ${input.mode === "replay" ? "Predefined replay patch" : "Repair Agent"} (${input.attempts} attempt${input.attempts === 1 ? "" : "s"})`,
+    `  -> Deterministic Verification (${exactCount}/${input.verifications.length} exact JSON matches)`,
+    `  -> Static Diff Pre-Check (${input.audit.staticDiffCheck.passed ? "PASS" : "FAIL"})`,
+    `  -> Patch Judge (${llmStatus.toUpperCase()})`,
+    "  -> Candidate Patch for human review (optional Draft PR)",
+  ].join("\n");
+  const summary = [
+    `Repair extraction for SERP Snapshot \`${input.fixtureName}\`.`,
+    "",
+    `**Trigger:** ${input.before.violations.join("; ") || "Layout Drift reported by triage"}.`,
+    "",
+    fencedCode(flow, "text"),
+    "",
+    modeNotice,
+    "",
+    `**Changed files:** \`${input.changedFiles.join("`, `")}\`.`,
+    "",
+    "<details>",
+    "<summary>Inspect the Candidate Patch</summary>",
+    "",
+    fencedCode(input.diff, "diff"),
+    "",
+    "</details>",
+  ].join("\n");
 
-The **Repair Loop** (\`runId: ${input.runId}\`) classified \`${input.fixtureName}\` as **Layout Drift** (signature \`${input.driftSignature}\`), generated a parser-only **Candidate Patch** inside an isolated staged workspace, and verified it through **Deterministic Verification** and patch review.
+  const evidence = `- **Before:** ${extractionLine(input.before)}
+- **After:** ${extractionLine(targetAfter)}
+- **Deterministic Verification:** Typecheck and parser/triage tests passed; ${exactCount}/${input.verifications.length} snapshots matched their expected JSON exactly.
+- **Patch review:** Static Diff Pre-Check ${input.audit.staticDiffCheck.passed ? "PASS" : "FAIL"}; LLM Patch Judge ${llmStatus.toUpperCase()}.
+- **Evidence limits:** ${missingExpected > 0 ? `${missingExpected} snapshot(s) have no expected JSON and received coverage checks only. ` : ""}Results cover the supplied Eval Cases; other layouts still need review.${input.attempts > 1 ? " Only the final verification and Judge outcomes are retained; earlier retry reasons are unavailable." : ""}
 
-${modeNotice}
+<details>
+<summary>Verification matrix: baseline, target, holdout and promoted Eval Cases</summary>
 
-> **Human handoff boundary:** This workflow opens a Draft PR and never merges to \`main\`. If you refine this patch for an edge case, capture it as a human-reviewed **Eval Case**:
-> \`npm run eval:promote -- --html <snapshot.html> --name <slug>\` (inspect draft JSON, then re-run with \`--confirm-reviewed\`).
-
-## Extraction Delta (\`${input.fixtureName}\`)
-
-| Metric | Before (Drift) | After (Candidate Patch) |
-| --- | --- | --- |
-| Organic results | ${input.before.organicCount} | ${targetAfter?.organicCount ?? 0} |
-| Unwrapped clean URLs | ${pct(input.before.cleanLinkRate)} | ${pct(targetAfter?.cleanLinkRate ?? 0)} |
-| AI Overview extracted | ${input.before.aiOverviewExtracted ? "yes" : "no"} | ${targetAfter?.aiOverviewExtracted ? "yes" : "no"} |
-| Pagination \`next_url\` | ${input.before.paginationNextPresent ? "yes" : "no"} | ${targetAfter?.paginationNextPresent ? "yes" : "no"} |
-
-## Deterministic Verification Matrix
+Baseline cases check Regression; the target checks the reported Layout Drift; the holdout checks different content; promoted cases preserve human-reviewed examples.
 
 | Snapshot | Role | Status | Expected JSON | Organic | Clean Links | AI Overview | Next URL |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 ${matrixRows}
 
-## Isolation, Usage & Cost Accounting
+</details>
 
+<details>
+<summary>Static checks and Patch Judge reasons</summary>
+
+### Static Diff Pre-Check (\`$0.00\`): **${input.audit.staticDiffCheck.passed ? "PASS" : "FAIL"}**
+
+${staticRows}
+
+${llmJudgeSection}
+
+</details>
+
+<details>
+<summary>Run details, isolation and cost accounting</summary>
+
+- **Run:** \`${input.runId}\`; Layout Drift signature \`${input.driftSignature}\`.
 - **Run mode:** \`${input.mode}\` (${input.attempts} attempt${input.attempts === 1 ? "" : "s"}, max ${input.maxRetries})
 - **Write-scope enforcement:** PASS (\`${input.changedFiles.join("`, `")}\` only)
 - **DOM context pruning (char-based):** ${pruningLine}
@@ -398,14 +468,23 @@ ${matrixRows}
 - **Billed model token usage:** ${formatTokenUsageLine(input.costSummary)}
 - **Rate-based cost estimate:** \`${formatCostUsd(input.costSummary.totalCostUsd)}\` (pre-attempt ceiling \`$${input.maxCostUsd.toFixed(2)}\`)
 
-## Patch Review
+DOM pruning measures input size, not total billed-token savings. The ceiling checks accumulated known cost before an attempt; it is not a guaranteed total-spend limit.
 
-### Static Diff Pre-Check (\`$0.00\`): **${input.audit.staticDiffCheck.passed ? "PASS" : "FAIL"}**
+</details>`;
 
-${staticRows}
+  const mergeDanger = `**Door:** two-way
 
-${llmJudgeSection}
-`;
+Revert the parser commit to restore the previous behavior, including the original Layout Drift. This workflow creates reviewable changes; it does not merge or deploy them.
+
+**Blast Radius:** Parser
+
+The changed parser paths can affect Organic Results, AI Overview and Pagination on other layouts. Passing these Eval Cases supports this Candidate Patch within the demonstrated scope.
+
+**Reviewer decision:** Inspect the diff and Before/After evidence. Accept if they cover the intended demo behavior; request a focused correction if a required case is wrong or missing. Human review and merge remain mandatory.
+
+If review reveals a new case, capture it with \`npm run eval:promote -- --html <snapshot.html> --name <slug>\`, inspect the draft expected JSON, then activate it with \`--confirm-reviewed\`.`;
+
+  return renderPrSkill(input.repoRoot, { summary, evidence, mergeDanger });
 }
 
 function buildEscalationReport(input: {
@@ -568,6 +647,8 @@ export function createRunHandoff(config: RunHandoffConfig) {
     } {
       const prTitle = buildRepairPrTitle(config.fixtureName, input.triage.coverage.driftSignature);
       const prBody = buildCandidateReportMarkdown({
+        repoRoot: config.repoRoot,
+        diff: input.diff,
         runId: config.runId,
         fixtureName: config.fixtureName,
         driftSignature: input.triage.coverage.driftSignature,

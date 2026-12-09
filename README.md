@@ -1,10 +1,36 @@
 # parser-heal-loop
 
-A bounded engineering workflow for diagnosing HTML **Layout Drift** on structured search result parsers, verifying **Candidate Patches** against regression and holdout suites, and handing reviewable Draft PRs and **Run Artifacts** to a human maintainer.
+A demo of an AI repair loop: detect an HTML parser failure, generate a Candidate Patch, verify it, and hand a Draft PR to a human reviewer.
 
-When an upstream search results page changes its DOM structure, HTTP collection still returns `200 OK` while structured extraction silently drops fields or returns malformed values. `parser-heal-loop` filters out non-parser incidents before spending model tokens, isolates the **Repair Agent** from hidden verification answers, enforces exact expected-output verification plus an independent **Patch Judge**, and never merges to `main` automatically.
+The example uses saved Google-style search pages. When their layout changes, the parser can lose Organic Results, AI Overview, or Pagination even though the page loaded successfully. This project demonstrates the repair workflow; collection and deployment are outside its scope.
 
-## Architecture
+## Run the demo
+
+From a Git checkout with Node.js 22+:
+
+```sh
+npm ci
+npm run check
+npm run loop:replay
+```
+
+Replay runs the supplied scenarios using a predefined patch, with no model calls. The LLM Patch Judge is marked as skipped. Inspect the console outcomes and the reports in `runs/<run-id>/`; a Candidate Patch is saved as `candidate.patch`.
+
+## Run with a coding agent
+
+Install and authenticate Codex CLI, then run:
+
+```sh
+npm run loop:run -- \
+  --fixture fixtures/scenarios/google-v2-layout-drift.html \
+  --mode codex --print-pr
+```
+
+Use `--mode claude` for Claude Code. By default, results stay local. Add `--open-pr` to push the verified branch and create a Draft PR; this requires authenticated `gh` and repository write access. Merging remains a human decision.
+
+See an [example generated PR](https://github.com/ijoshwang/parser-heal-loop/pull/2). For model, retry, and budget options, run `npm run loop:run -- --help`.
+
+## How it works
 
 ```mermaid
 flowchart TD
@@ -21,48 +47,8 @@ flowchart TD
     J -->|"pass"| P["6. Persist Run Artifact + Optional Draft PR"]
 ```
 
-- **Zero-LLM 5-Way Triage (`healthy | blocked | unsupported | drift | unknown`)**: Halts CAPTCHA walls (`blocked`), encrypted `/goto?url=` links (`unsupported`), and unrecognized error pages (`unknown`) at `$0.00` model cost. Legitimate optional omissions (missing snippets, no AI Overview, final page without `next_url`) pass as `healthy`.
-- **Staged Workspace Isolation**: The **Repair Agent** edits only `src/parser/` inside a minimal temporary directory excluding `.git`, `evals/verification/` (holdout pages and expected JSONs), `evals/promoted/`, and `src/loop/replay-fixture.ts`.
-- **Two-Gate Verification**:
-  1. **Deterministic Verification**: `tsc --noEmit`, unit tests, and exact deep-equality expected-output assertions across baseline v1 fixtures, the target drifted snapshot, an unseen holdout snapshot, and promoted **Eval Cases**.
-  2. **Static Diff Pre-Check + Fresh-Context Patch Judge**: Zero-cost static diff checks followed (in live mode) by an independent LLM **Patch Judge** validated against a strict 5-criterion Zod schema.
-- **Durable Run Artifacts & Transparent Cost Accounting**: Every run writes `runs/<run-id>/{result.json,report.md,candidate.patch}` and appends to `runs/ledger.local.jsonl`. Live runs parse real model token usage (`uncached_input`, `cached_input`, `output`) and compute rate-based cost estimates without hardcoded per-call constants.
+TypeScript coordinates the loop; Cheerio parses HTML and Zod checks the output schema. The Repair Agent works in a separate workspace, and only parser changes are accepted.
 
-See [docs/design.md](docs/design.md), [GLOSSARY.md](GLOSSARY.md), and [docs/adr/](docs/adr/) for full design and architecture decisions.
+Verification compares outputs with the supplied baseline, target, and holdout expectations. Static checks and an independent LLM Patch Judge review the patch before handoff. PR bodies follow the repository's [PR skill](.agents/skills/pr/SKILL.md), showing the change, evidence, and merge risks.
 
-## Quickstart (Offline Replay)
-
-Run typecheck, unit tests, and the offline replay suite (zero LLM calls, `$0.00`):
-
-```sh
-npm install
-npm run check
-npm run loop:replay
-```
-
-> **Note on `replay` vs `live`:** `replay` exercises the full orchestration, staged workspace isolation, exact **Deterministic Verification**, static diff pre-check, and **Run Artifact** pipeline using a predefined patch. In `replay` mode, the LLM **Patch Judge** is explicitly recorded as `skipped`.
-
-## Running with a Live Coding Agent
-
-With the Codex CLI (`codex`) or Claude Code (`claude`) installed and authenticated locally:
-
-```sh
-npm run loop:run -- --fixture fixtures/scenarios/google-v2-layout-drift.html --mode codex --print-pr
-npm run loop:run -- --fixture fixtures/scenarios/google-v2-layout-drift.html --mode claude --print-pr
-```
-
-Pass `--open-pr` to push the verified branch and open a **Draft PR** via `gh pr create --draft` for human review, or `--keep-branch` to retain the verified local branch without pushing. Optional flags include `--model <name>`, `--judge-model <name>`, `--max-retries <int>`, and `--max-cost-usd <number>`.
-
-See [PR #2](https://github.com/ijoshwang/parser-heal-loop/pull/2) for a live Draft PR generated end-to-end by `codex` (isolated **Repair Agent**, exact **Deterministic Verification**, static diff pre-check, and fresh-context LLM **Patch Judge**).
-
-## Promoting Human-Reviewed Eval Cases
-
-When a human reviewer refines a patch for a new edge case, promote that **SERP Snapshot** into `evals/promoted/` in two explicit steps:
-
-```sh
-# 1. Capture snapshot and generate draft expected JSON (ignored by verification until reviewed)
-npm run eval:promote -- --html <snapshot.html> --name <slug>
-
-# 2. Inspect/edit evals/promoted/<slug>.draft.expected.json, then activate it
-npm run eval:promote -- --html <snapshot.html> --name <slug> --confirm-reviewed
-```
+For details, see the [design](docs/design.md), [architecture decisions](docs/adr/), [glossary](GLOSSARY.md), and [human-reviewed Eval Case workflow](evals/promoted/README.md).

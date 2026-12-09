@@ -1,6 +1,7 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { formatCostUsd } from "./cost";
+import type { LoopFinalStatus } from "./handoff";
 import { runRepairLoop } from "./orchestrator";
 import type { ProviderMode } from "./providers";
 
@@ -186,35 +187,46 @@ function main(): void {
   const repoRoot = process.cwd();
 
   if (args.suite === "replay") {
-    const scenarios = [
+    const scenarios: Array<{
+      label: string;
+      file: string;
+      expectedStatuses: LoopFinalStatus[];
+    }> = [
       {
         label: "Scenario 1: Baseline Healthy SERP (v1)",
         file: "fixtures/baseline/google-v1-healthy.html",
+        expectedStatuses: ["HEALTHY_NOOP"],
       },
       {
         label:
           "Scenario 2: Baseline Optional Fields (No AI Overview / Final Page / Missing Snippet)",
         file: "fixtures/baseline/google-v1-optional-fields.html",
+        expectedStatuses: ["HEALTHY_NOOP"],
       },
       {
         label: "Scenario 3: Access Block / CAPTCHA (Zero-LLM Circuit Breaker)",
         file: "fixtures/scenarios/google-v3-access-block.html",
+        expectedStatuses: ["HALTED_BLOCKED"],
       },
       {
         label: "Scenario 4: Unsupported /goto Redirect (Zero-LLM Circuit Breaker)",
         file: "fixtures/scenarios/google-v4-unsupported-redirect.html",
+        expectedStatuses: ["HALTED_UNSUPPORTED"],
       },
       {
         label: "Scenario 5: Unknown Error Page (Zero-LLM Fail-Closed)",
         file: "fixtures/scenarios/google-v5-unknown-error.html",
+        expectedStatuses: ["HALTED_UNKNOWN"],
       },
       {
         label:
           "Scenario 6: Google Layout Drift (Staged Repair + Exact Verification + Static Check)",
         file: "fixtures/scenarios/google-v2-layout-drift.html",
+        expectedStatuses: ["CANDIDATE_READY", "HEALTHY_NOOP"],
       },
     ];
 
+    let mismatches = 0;
     for (const scenario of scenarios) {
       const outcome = runRepairLoop({
         repoRoot,
@@ -223,6 +235,18 @@ function main(): void {
         ignoreDedup: true,
       });
       printScenarioResult(scenario.label, outcome);
+      if (!scenario.expectedStatuses.includes(outcome.entry.finalStatus)) {
+        mismatches++;
+        console.error(
+          `Replay mismatch: ${scenario.label}: expected ${scenario.expectedStatuses.join(" or ")}, got ${outcome.entry.finalStatus}`,
+        );
+      }
+    }
+    console.log(
+      `\nReplay suite: ${mismatches === 0 ? "PASS" : "FAIL"} (${scenarios.length - mismatches}/${scenarios.length} scenarios matched)`,
+    );
+    if (mismatches > 0) {
+      process.exitCode = 1;
     }
     return;
   }

@@ -1,25 +1,24 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { collectVerificationCases, evaluateVerificationCase } from "../src/loop/verify-worktree";
 import { parseGoogleSerp } from "../src/parser/google-serp";
+import { GoogleSerpSchema } from "../src/schema/google-serp";
 
 const REPO_ROOT = process.cwd();
 
-describe("Google SERP baseline and promoted parser contract", () => {
-  it("passes all baseline and promoted Eval Cases via shared worktree verifier", () => {
-    const cases = collectVerificationCases(null, REPO_ROOT);
-    const baselineCases = cases.filter((c) => c.role === "baseline");
-    expect(baselineCases.length).toBeGreaterThanOrEqual(2);
+describe("Google SERP baseline parser contract", () => {
+  it("matches every baseline expected output without depending on hidden verification code", () => {
+    const baselineDir = path.join(REPO_ROOT, "fixtures/baseline");
+    const fixtures = readdirSync(baselineDir).filter((file) => file.endsWith(".html"));
+    expect(fixtures.length).toBeGreaterThanOrEqual(2);
 
-    for (const testCase of cases) {
-      const result = evaluateVerificationCase(testCase);
-      expect(
-        result.healthy,
-        `${result.name} (${result.role}) failed: ${result.violations.join("; ")}`,
-      ).toBe(true);
-      expect(result.exactMatch, `${result.name} expected exact JSON match`).toBe(true);
-      expect(result.violations).toEqual([]);
+    for (const fixture of fixtures) {
+      const parsed = parseGoogleSerp(readFileSync(path.join(baselineDir, fixture), "utf8"));
+      const expected = JSON.parse(
+        readFileSync(path.join(baselineDir, fixture.replace(/\.html$/, ".expected.json")), "utf8"),
+      );
+      expect(parsed, `${fixture} expected exact JSON match`).toEqual(expected);
+      expect(GoogleSerpSchema.safeParse(parsed).success, `${fixture} schema`).toBe(true);
     }
   });
 

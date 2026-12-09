@@ -1,3 +1,4 @@
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -29,6 +30,45 @@ describe("Staged Workspace & Worktree Sandbox (ADR-0002)", () => {
       expect(existsSync(path.join(sandbox.stagePath, "evals/promoted"))).toBe(false);
       expect(existsSync(path.join(sandbox.stagePath, "src/loop/replay-fixture.ts"))).toBe(false);
       expect(existsSync(path.join(sandbox.stagePath, "fixtures/scenarios"))).toBe(false);
+    } finally {
+      sandbox.cleanup(true);
+    }
+  });
+
+  it("runs baseline tests and typecheck inside the stage and rejects a broken parser", () => {
+    const sandbox = createPatchSandbox(REPO_ROOT, `test/stage-baseline-${Date.now()}`);
+    const runBaseline = () =>
+      spawnSync(
+        process.execPath,
+        [
+          path.join(sandbox.stagePath, "node_modules/vitest/vitest.mjs"),
+          "run",
+          "tests/parser.test.ts",
+        ],
+        { cwd: sandbox.stagePath, encoding: "utf8", timeout: 60_000 },
+      );
+    try {
+      const baseline = runBaseline();
+      expect(baseline.error).toBeUndefined();
+      expect(baseline.status, baseline.stdout + baseline.stderr).toBe(0);
+      execFileSync(path.join(sandbox.stagePath, "node_modules/.bin/tsc"), ["--noEmit"], {
+        cwd: sandbox.stagePath,
+        stdio: "pipe",
+        timeout: 60_000,
+      });
+      expect(existsSync(path.join(sandbox.stagePath, "src/loop"))).toBe(false);
+      expect(existsSync(path.join(sandbox.stagePath, "evals"))).toBe(false);
+      const parserPath = path.join(sandbox.stagePath, "src/parser/google-serp.ts");
+      const parser = readFileSync(parserPath, "utf8");
+      expect(parser).toContain("organic_results: organicResults,");
+      writeFileSync(
+        parserPath,
+        parser.replace("organic_results: organicResults,", "organic_results: [],"),
+      );
+      const broken = runBaseline();
+      expect(broken.error).toBeUndefined();
+      expect(broken.status).toBe(1);
+      expect(broken.stdout + broken.stderr).toContain("AssertionError");
     } finally {
       sandbox.cleanup(true);
     }
