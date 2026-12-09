@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   cpSync,
   existsSync,
@@ -11,7 +11,7 @@ import {
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { parseCliArgs } from "../src/loop/cli";
 import {
   aggregateModelCalls,
@@ -35,11 +35,13 @@ import {
   replayRepairAgentAdapter,
 } from "../src/loop/providers";
 import { createPatchSandbox } from "../src/loop/sandbox";
-import { evaluateHtmlCoverage } from "../src/loop/triage";
+import { triageSerpHtml } from "../src/loop/triage";
+
+// Keep a known failing starting point even after the production parser learns v2.
+vi.mock("../src/parser/selectors", () => import("./fixtures/legacy-selectors"));
 
 const REPO_ROOT = process.cwd();
 const V1_HEALTHY = path.join(REPO_ROOT, "fixtures/baseline/google-v1-healthy.html");
-const V2_DRIFT = path.join(REPO_ROOT, "fixtures/scenarios/google-v2-layout-drift.html");
 const V3_BLOCKED = path.join(REPO_ROOT, "fixtures/scenarios/google-v3-access-block.html");
 const V4_UNSUPPORTED = path.join(
   REPO_ROOT,
@@ -54,16 +56,24 @@ const SAMPLE_SOURCES = {
   schemaTs: "export const GoogleSerpSchema = {};",
 };
 
+function removeTempDir(dir: string): void {
+  if (process.platform === "darwin") {
+    execFileSync("/usr/bin/trash", [dir]);
+  } else {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 function withTempRunDir(fn: (tmpDir: string, ledgerPath: string) => void): void {
   const tmpDir = mkdtempSync(path.join(os.tmpdir(), "parser-repair-test-"));
   try {
     fn(tmpDir, path.join(tmpDir, "ledger.local.jsonl"));
   } finally {
-    rmSync(tmpDir, { recursive: true, force: true });
+    removeTempDir(tmpDir);
   }
 }
 
-function withCommittedRepoCopy(fn: (tmpRepo: string) => void): void {
+function withCommittedRepoCopy(fn: (tmpRepo: string) => void, useLegacySelectors = false): void {
   const tmpRepo = mkdtempSync(path.join(os.tmpdir(), "parser-repair-repo-"));
   try {
     for (const rel of [
@@ -74,6 +84,7 @@ function withCommittedRepoCopy(fn: (tmpRepo: string) => void): void {
       ".agents",
       "package.json",
       "tsconfig.json",
+      ".gitignore",
     ]) {
       const src = path.join(REPO_ROOT, rel);
       if (existsSync(src)) {
@@ -81,6 +92,12 @@ function withCommittedRepoCopy(fn: (tmpRepo: string) => void): void {
       }
     }
     symlinkSync(path.join(REPO_ROOT, "node_modules"), path.join(tmpRepo, "node_modules"), "dir");
+    if (useLegacySelectors) {
+      cpSync(
+        path.join(REPO_ROOT, "tests/fixtures/legacy-selectors.ts"),
+        path.join(tmpRepo, "src/parser/selectors.ts"),
+      );
+    }
     execFileSync("git", ["init"], { cwd: tmpRepo, stdio: "ignore" });
     execFileSync("git", ["config", "user.name", "Test User"], { cwd: tmpRepo, stdio: "ignore" });
     execFileSync("git", ["config", "user.email", "test@example.com"], {
@@ -91,8 +108,17 @@ function withCommittedRepoCopy(fn: (tmpRepo: string) => void): void {
     execFileSync("git", ["commit", "-m", "snapshot"], { cwd: tmpRepo, stdio: "ignore" });
     fn(tmpRepo);
   } finally {
-    rmSync(tmpRepo, { recursive: true, force: true });
+    removeTempDir(tmpRepo);
   }
+}
+
+function withRepairRepo(fn: (repoRoot: string, runsDir: string, ledgerPath: string) => void): void {
+  withCommittedRepoCopy((repoRoot) => {
+    const target = path.join(repoRoot, "fixtures/scenarios/google-v2-layout-drift.html");
+    expect(triageSerpHtml(readFileSync(target, "utf8")).verdict).toBe("drift");
+    const runsDir = path.join(repoRoot, "runs");
+    fn(repoRoot, runsDir, path.join(runsDir, "ledger.local.jsonl"));
+  }, true);
 }
 
 function makeValidJudgeJson(allPass = true): string {
@@ -400,22 +426,15 @@ describe("Repair Loop Orchestrator (Run Artifacts, Honest Dedup, Exception Safet
   });
 
   it("repairs layout drift in replay mode with $0.00 cost, skipped LLM Judge, durable artifacts, and honest dedup", () => {
-    const alreadyRepaired = evaluateHtmlCoverage(readFileSync(V2_DRIFT, "utf8")).healthy;
-    withTempRunDir((runsDir, ledgerPath) => {
+    withRepairRepo((tmpRepo, runsDir, ledgerPath) => {
       // 1. Dry run (does NOT retain branch) -> CANDIDATE_READY, $0.00, llmJudge=skipped
       const dryRun = runRepairLoop({
-        repoRoot: REPO_ROOT,
-        fixturePath: V2_DRIFT,
+        repoRoot: tmpRepo,
+        fixturePath: path.join(tmpRepo, "fixtures/scenarios/google-v2-layout-drift.html"),
         mode: "replay",
         ledgerPath,
         runsDir,
       });
-
-      if (alreadyRepaired) {
-        expect(dryRun.entry.finalStatus).toBe("HEALTHY_NOOP");
-        expect(dryRun.entry.estimatedCostUsd).toBe(0);
-        return;
-      }
 
       expect(dryRun.entry.finalStatus).toBe("CANDIDATE_READY");
       expect(dryRun.entry.estimatedCostUsd).toBe(0);
@@ -433,8 +452,8 @@ describe("Repair Loop Orchestrator (Run Artifacts, Honest Dedup, Exception Safet
       let retainedBranch: string | undefined;
       try {
         const keptRun = runRepairLoop({
-          repoRoot: REPO_ROOT,
-          fixturePath: V2_DRIFT,
+          repoRoot: tmpRepo,
+          fixturePath: path.join(tmpRepo, "fixtures/scenarios/google-v2-layout-drift.html"),
           mode: "replay",
           keepBranch: true,
           ledgerPath,
@@ -446,8 +465,8 @@ describe("Repair Loop Orchestrator (Run Artifacts, Honest Dedup, Exception Safet
 
         // 3. Now that a retained branch actually exists, dedup SHOULD skip!
         const duplicate = runRepairLoop({
-          repoRoot: REPO_ROOT,
-          fixturePath: V2_DRIFT,
+          repoRoot: tmpRepo,
+          fixturePath: path.join(tmpRepo, "fixtures/scenarios/google-v2-layout-drift.html"),
           mode: "replay",
           ledgerPath,
           runsDir,
@@ -458,7 +477,7 @@ describe("Repair Loop Orchestrator (Run Artifacts, Honest Dedup, Exception Safet
         if (retainedBranch) {
           try {
             execFileSync("git", ["branch", "-D", retainedBranch], {
-              cwd: REPO_ROOT,
+              cwd: tmpRepo,
               stdio: "ignore",
             });
           } catch {
@@ -470,10 +489,7 @@ describe("Repair Loop Orchestrator (Run Artifacts, Honest Dedup, Exception Safet
   });
 
   it("retries after write-scope violation, runs live Patch Judge, and publishes Draft PR", () => {
-    if (evaluateHtmlCoverage(readFileSync(V2_DRIFT, "utf8")).healthy) {
-      return;
-    }
-    withTempRunDir((runsDir, ledgerPath) => {
+    withRepairRepo((tmpRepo, runsDir, ledgerPath) => {
       const seenFailures: string[][] = [];
       const flakyAgent: RepairAgentAdapter = {
         name: "mock-codex",
@@ -524,60 +540,55 @@ describe("Repair Loop Orchestrator (Run Artifacts, Honest Dedup, Exception Safet
         },
       };
 
-      withCommittedRepoCopy((tmpRepo) => {
-        // Uncommitted dirty file must NOT leak into the pushed PR branch.
-        writeFileSync(path.join(tmpRepo, "dirty-uncommitted.txt"), "do not leak\n", "utf8");
+      // Uncommitted dirty file must NOT leak into the pushed PR branch.
+      writeFileSync(path.join(tmpRepo, "dirty-uncommitted.txt"), "do not leak\n", "utf8");
 
-        const outcome = runRepairLoop({
-          repoRoot: tmpRepo,
-          fixturePath: path.join(tmpRepo, "fixtures/scenarios/google-v2-layout-drift.html"),
-          mode: "codex",
-          maxRetries: 3,
-          maxCostUsd: 0.5,
-          openPr: true,
-          ledgerPath,
-          runsDir,
-          repairAgent: flakyAgent,
-          llmJudge: passingJudge,
-          prPublisher: {
-            publish() {
-              return "https://github.com/example/parser-heal-loop/pull/42";
-            },
+      const outcome = runRepairLoop({
+        repoRoot: tmpRepo,
+        fixturePath: path.join(tmpRepo, "fixtures/scenarios/google-v2-layout-drift.html"),
+        mode: "codex",
+        maxRetries: 3,
+        maxCostUsd: 0.5,
+        openPr: true,
+        ledgerPath,
+        runsDir,
+        repairAgent: flakyAgent,
+        llmJudge: passingJudge,
+        prPublisher: {
+          publish() {
+            return "https://github.com/example/parser-heal-loop/pull/42";
           },
-        });
-        const createdBranch = outcome.entry.branchName;
-
-        expect(outcome.entry.finalStatus).toBe("PR_OPENED");
-        expect(outcome.entry.attempts).toBe(2);
-        expect(outcome.entry.llmJudgeStatus).toBe("pass");
-        expect(outcome.entry.estimatedCostUsd).toBeCloseTo(0.01855, 5);
-        expect(seenFailures[1]?.[0]).toContain("Write-scope violation");
-        expect(outcome.prBody).toContain("Applied model rates:");
-        expect(outcome.prBody).toContain(
-          "`gpt-5.3-codex` ($1.75 in / $0.175 cached / $14 out per 1M)",
-        );
-        const resultJson = JSON.parse(
-          readFileSync(path.join(outcome.artifactDir, "result.json"), "utf8"),
-        ) as { costSummary: { calls: Array<{ rate: unknown }> } };
-        expect(resultJson.costSummary.calls[0]?.rate).toEqual(
-          MODEL_RATES_USD_PER_MILLION["gpt-5.3-codex"],
-        );
-        if (createdBranch) {
-          const branchFiles = execFileSync("git", ["ls-tree", "-r", "--name-only", createdBranch], {
-            cwd: tmpRepo,
-            encoding: "utf8",
-          });
-          expect(branchFiles).not.toContain("dirty-uncommitted.txt");
-        }
+        },
       });
+      const createdBranch = outcome.entry.branchName;
+
+      expect(outcome.entry.finalStatus).toBe("PR_OPENED");
+      expect(outcome.entry.attempts).toBe(2);
+      expect(outcome.entry.llmJudgeStatus).toBe("pass");
+      expect(outcome.entry.estimatedCostUsd).toBeCloseTo(0.01855, 5);
+      expect(seenFailures[1]?.[0]).toContain("Write-scope violation");
+      expect(outcome.prBody).toContain("Applied model rates:");
+      expect(outcome.prBody).toContain(
+        "`gpt-5.3-codex` ($1.75 in / $0.175 cached / $14 out per 1M)",
+      );
+      const resultJson = JSON.parse(
+        readFileSync(path.join(outcome.artifactDir, "result.json"), "utf8"),
+      ) as { costSummary: { calls: Array<{ rate: unknown }> } };
+      expect(resultJson.costSummary.calls[0]?.rate).toEqual(
+        MODEL_RATES_USD_PER_MILLION["gpt-5.3-codex"],
+      );
+      if (createdBranch) {
+        const branchFiles = execFileSync("git", ["ls-tree", "-r", "--name-only", createdBranch], {
+          cwd: tmpRepo,
+          encoding: "utf8",
+        });
+        expect(branchFiles).not.toContain("dirty-uncommitted.txt");
+      }
     });
   });
 
   it("catches Repair Agent and PR publisher exceptions cleanly and persists escalation Run Artifacts", () => {
-    if (evaluateHtmlCoverage(readFileSync(V2_DRIFT, "utf8")).healthy) {
-      return;
-    }
-    withTempRunDir((runsDir, ledgerPath) => {
+    withRepairRepo((tmpRepo, runsDir, ledgerPath) => {
       const crashingAgent: RepairAgentAdapter = {
         name: "crashing-agent",
         run() {
@@ -586,8 +597,8 @@ describe("Repair Loop Orchestrator (Run Artifacts, Honest Dedup, Exception Safet
       };
 
       const crashedOutcome = runRepairLoop({
-        repoRoot: REPO_ROOT,
-        fixturePath: V2_DRIFT,
+        repoRoot: tmpRepo,
+        fixturePath: path.join(tmpRepo, "fixtures/scenarios/google-v2-layout-drift.html"),
         mode: "codex",
         maxRetries: 1,
         ledgerPath,
@@ -602,31 +613,26 @@ describe("Repair Loop Orchestrator (Run Artifacts, Honest Dedup, Exception Safet
       expect(existsSync(path.join(crashedOutcome.artifactDir, "report.md"))).toBe(true);
 
       // Also verify publisher failure is caught fail-closed
-      withCommittedRepoCopy((tmpRepo) => {
-        const publishFail = runRepairLoop({
-          repoRoot: tmpRepo,
-          fixturePath: path.join(tmpRepo, "fixtures/scenarios/google-v2-layout-drift.html"),
-          mode: "replay",
-          openPr: true,
-          ledgerPath,
-          runsDir,
-          prPublisher: {
-            publish() {
-              throw new Error("gh auth login required");
-            },
+      const publishFail = runRepairLoop({
+        repoRoot: tmpRepo,
+        fixturePath: path.join(tmpRepo, "fixtures/scenarios/google-v2-layout-drift.html"),
+        mode: "replay",
+        openPr: true,
+        ledgerPath,
+        runsDir,
+        prPublisher: {
+          publish() {
+            throw new Error("gh auth login required");
           },
-        });
-        expect(publishFail.entry.finalStatus).toBe("ESCALATED_FAIL_CLOSED");
-        expect(publishFail.escalationReport).toContain("gh auth login required");
-        expect(existsSync(path.join(publishFail.artifactDir, "candidate.patch"))).toBe(true);
+        },
       });
+      expect(publishFail.entry.finalStatus).toBe("ESCALATED_FAIL_CLOSED");
+      expect(publishFail.escalationReport).toContain("gh auth login required");
+      expect(existsSync(path.join(publishFail.artifactDir, "candidate.patch"))).toBe(true);
     });
   });
   it("reports unavailable usage and unlisted model rates explicitly rather than as zero calls", () => {
-    if (evaluateHtmlCoverage(readFileSync(V2_DRIFT, "utf8")).healthy) {
-      return;
-    }
-    withTempRunDir((runsDir, ledgerPath) => {
+    withRepairRepo((tmpRepo, runsDir, ledgerPath) => {
       const noUsageAgent: RepairAgentAdapter = {
         name: "mock-codex",
         run(ctx) {
@@ -644,8 +650,8 @@ describe("Repair Loop Orchestrator (Run Artifacts, Honest Dedup, Exception Safet
       };
 
       const outcome = runRepairLoop({
-        repoRoot: REPO_ROOT,
-        fixturePath: V2_DRIFT,
+        repoRoot: tmpRepo,
+        fixturePath: path.join(tmpRepo, "fixtures/scenarios/google-v2-layout-drift.html"),
         mode: "codex",
         ledgerPath,
         runsDir,
@@ -763,7 +769,7 @@ describe("Repair Loop Orchestrator (Run Artifacts, Honest Dedup, Exception Safet
         localSandbox.cleanup(true);
       }
     } finally {
-      rmSync(tmpRepo, { recursive: true, force: true });
+      removeTempDir(tmpRepo);
     }
   });
 });
@@ -809,7 +815,7 @@ describe("Two-Step Eval Case Promotion & CLI Argument Validation", () => {
       expect(existsSync(promotedRes.jsonDest)).toBe(true);
       expect(existsSync(draftRes.jsonDest)).toBe(false);
     } finally {
-      rmSync(tmpRepo, { recursive: true, force: true });
+      removeTempDir(tmpRepo);
     }
   });
 
@@ -841,5 +847,83 @@ describe("Two-Step Eval Case Promotion & CLI Argument Validation", () => {
     expect(valid.maxRetries).toBe(3);
     expect(valid.maxCostUsd).toBe(0.5);
     expect(valid.openPr).toBe(true);
+  });
+});
+
+describe("Replay CLI outcomes", () => {
+  const runSuite = (repoRoot: string) =>
+    spawnSync(process.execPath, ["--import", "tsx", "src/loop/cli.ts", "--suite", "replay"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      timeout: 60_000,
+    });
+
+  it("returns success only when all six scenarios match their expected outcomes", () => {
+    withCommittedRepoCopy((repoRoot) => {
+      const result = runSuite(repoRoot);
+      expect(result.error).toBeUndefined();
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stdout.match(/=== Scenario/g)).toHaveLength(6);
+      expect(result.stdout).toContain("Final Status:   CANDIDATE_READY");
+      expect(result.stdout).toContain("Replay suite: PASS (6/6 scenarios matched)");
+    }, true);
+  });
+
+  it("returns failure when deterministic verification rejects the repair", () => {
+    withCommittedRepoCopy((repoRoot) => {
+      const expectedPath = path.join(
+        repoRoot,
+        "evals/verification/google-v2-layout-drift.expected.json",
+      );
+      const expected = JSON.parse(readFileSync(expectedPath, "utf8"));
+      expected.query = "deliberately different expected query";
+      writeFileSync(expectedPath, JSON.stringify(expected));
+      const result = runSuite(repoRoot);
+      expect(result.error).toBeUndefined();
+      expect(result.status, result.stdout + result.stderr).toBe(1);
+      expect(result.stdout).toContain("Final Status:   ESCALATED_FAIL_CLOSED");
+      expect(result.stderr).toContain("Scenario 6");
+      expect(result.stderr).toContain("expected CANDIDATE_READY or HEALTHY_NOOP");
+    }, true);
+  });
+
+  it("detects the wrong halt reason and still runs the remaining scenarios", () => {
+    withCommittedRepoCopy((repoRoot) => {
+      cpSync(
+        path.join(repoRoot, "fixtures/scenarios/google-v5-unknown-error.html"),
+        path.join(repoRoot, "fixtures/scenarios/google-v3-access-block.html"),
+      );
+      // Keep the final scenario healthy so this failure is solely the wrong halt reason.
+      replayRepairAgentAdapter.run({
+        workspacePath: repoRoot,
+        prunedHtml: "",
+        violations: [],
+        previousFailures: [],
+        attempt: 1,
+      });
+      const result = runSuite(repoRoot);
+      expect(result.error).toBeUndefined();
+      expect(result.status, result.stdout + result.stderr).toBe(1);
+      expect(result.stderr).toContain("expected HALTED_BLOCKED, got HALTED_UNKNOWN");
+      expect(result.stdout.match(/=== Scenario/g)).toHaveLength(6);
+      expect(result.stdout.match(/Final Status: {3}HEALTHY_NOOP/g)).toHaveLength(3);
+    }, true);
+  });
+
+  it("accepts a healthy v2 snapshot after its parser repair has been adopted", () => {
+    withCommittedRepoCopy((repoRoot) => {
+      replayRepairAgentAdapter.run({
+        workspacePath: repoRoot,
+        prunedHtml: "",
+        violations: [],
+        previousFailures: [],
+        attempt: 1,
+      });
+      const result = runSuite(repoRoot);
+      expect(result.error).toBeUndefined();
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stdout.match(/Final Status: {3}HEALTHY_NOOP/g)).toHaveLength(3);
+      expect(result.stdout).toContain("Replay suite: PASS (6/6 scenarios matched)");
+    }, true);
   });
 });
