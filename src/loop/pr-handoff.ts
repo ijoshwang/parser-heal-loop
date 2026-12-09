@@ -50,7 +50,7 @@ export function buildHealPrBody(input: PrBundleInput): string {
 
 Autonomous self-healing loop detected a Google SERP DOM layout drift on \`${input.fixtureName}\` (drift signature \`${input.driftSignature}\`), verified it was not an anti-bot block or encrypted \`/goto\` redirect, patched \`src/parser/**\` inside an isolated \`git worktree\`, and passed all deterministic + fresh-context Judge gates.
 
-> **Human handoff boundary:** This loop never auto-merges parser changes to \`main\`. If you edit this PR to catch an edge case, run \`pnpm eval:promote -- --html <snapshot.html> --name <slug>\` to lock that correction in as a permanent regression fixture.
+> **Human handoff boundary:** This loop never auto-merges parser changes to \`main\`. If you edit this PR to catch an edge case, run \`npm run eval:promote -- --html <snapshot.html> --name <slug>\` to lock that correction in as a permanent regression fixture.
 
 ## Field-Coverage Delta (\`${input.fixtureName}\`)
 

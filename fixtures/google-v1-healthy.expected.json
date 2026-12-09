@@ -5,8 +5,8 @@
     {
       "position": 1,
       "title": "Real-Time SERP API Latency Benchmarks (2026)",
-      "link": "https://www.searchapi.io/blog/serp-latency-study",
-      "domain": "searchapi.io",
+      "link": "https://engineering.example.dev/serp-latency-study",
+      "domain": "engineering.example.dev",
       "snippet": "P50 and P95 response times across Google Search, Maps, and Shopping endpoints under 1,000 RPS concurrency."
     },
     {
@@ -35,8 +35,8 @@
     "summary": "Real-time SERP APIs typically deliver median response latencies between 0.9s and 2.5s depending on geo-targeting, proxy routing, and dynamic module parsing.",
     "citations": [
       {
-        "title": "SearchApi Google Search Docs",
-        "link": "https://www.searchapi.io/docs/google"
+        "title": "Search API Extraction Guide",
+        "link": "https://docs.example.dev/search-api-guide"
       },
       {
         "title": "2026 SERP Latency Report",

@@ -1,25 +1,25 @@
 {
-  "name": "serp-heal-loop",
+  "name": "parser-heal-loop",
   "version": "0.1.0",
   "private": true,
-  "description": "Autonomous 3am SERP parser self-healing loop with anti-bot circuit breakers, tamper guard, hold-out fixtures, fresh-context Judge, and human-correction eval flywheel.",
+  "description": "Autonomous HTML parser self-healing loop with zero-LLM circuit breakers, write-scope tamper guard, hold-out regression fixtures, and fresh-context diff auditing.",
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "check": "pnpm typecheck && pnpm test",
+    "check": "tsc --noEmit && vitest run",
     "loop:run": "tsx src/loop/cli.ts",
     "loop:replay": "tsx src/loop/cli.ts --suite replay",
     "eval:promote": "tsx src/loop/promote-eval.ts"
   },
   "dependencies": {
-    "cheerio": "^1.0.0",
-    "zod": "^3.24.2"
+    "cheerio": "^1.2.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@types/node": "^22.13.10",
-    "tsx": "^4.19.3",
-    "typescript": "^5.8.2",
-    "vitest": "^3.0.8"
+    "@types/node": "^26.6.11",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
   }
 }
