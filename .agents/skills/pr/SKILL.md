@@ -17,10 +17,13 @@ instructions below guide human and agent authors who maintain the report.
 
 - `summary`: the reported Layout Drift, a short execution flow, execution mode,
   changed files, and the actual Candidate Patch in a collapsible diff.
-- `evidence`: Before/After extraction, the final verification and Patch Judge
-  outcomes, with the full matrix and accounting in collapsible details. Label
-  skipped checks, missing expected JSON, unknown usage, and unavailable retry
-  history explicitly. Attribute LLM opinions to the Patch Judge.
+- `evidence`: Before/After extraction and a short attempt-by-attempt account:
+  why each attempt failed, the actual revision diff, and the next Judge's
+  reassessment of previously rejected criteria. Keep full per-attempt patches,
+  verification matrices, Judge reasons, and accounting in collapsible details.
+  Label unrun/skipped checks, missing expected JSON, unknown usage, and unavailable
+  historical attempts explicitly. Attribute LLM opinions to the Patch Judge;
+  passing a reassessment is evidence for review, not proof of a general fix.
 - `mergeDanger`: Door, rollback consequences, Blast Radius, and the reviewer's
   next decision. A passing check supports human review; it does not trigger merge.
 

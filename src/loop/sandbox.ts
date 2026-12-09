@@ -10,6 +10,7 @@ import {
   readFileSync,
   rmSync,
   symlinkSync,
+  writeFileSync,
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -33,11 +34,19 @@ export interface SandboxChangeInspection {
   changedFiles: string[];
   violations: string[];
   diff: string;
+  changesFromPrevious: string | null;
+}
+
+export interface VerificationCheck {
+  name: "typecheck" | "parser-tests" | "fixtures";
+  status: "passed" | "failed" | "not-run";
+  output: string;
 }
 
 export interface SandboxVerificationResult {
   passed: boolean;
   verifications: FixtureVerification[];
+  checks: VerificationCheck[];
   error?: string;
 }
 
@@ -201,24 +210,59 @@ function populateStageFromWorktree(
   return snapshotDirectoryFiles(stagePath);
 }
 
-function listWorktreeUntracked(worktreePath: string): string[] {
-  const untrackedRaw = runGit(worktreePath, ["ls-files", "--others", "--exclude-standard"]);
-  return untrackedRaw
-    .split("\n")
-    .map((line) => line.trim().replace(/\\/g, "/").replace(/^\.\//, ""))
-    .filter((line) => line.length > 0 && line !== "node_modules");
-}
-
-function captureFullUnifiedDiff(worktreePath: string, untracked: string[]): string {
-  if (untracked.length === 0) {
-    return runGit(worktreePath, ["diff", "HEAD"]);
-  }
-
-  runGit(worktreePath, ["add", "-N", "--", ...untracked]);
+/** Diff snapshots without admitting rejected edits into the trusted worktree. */
+function diffSnapshots(before: Map<string, Buffer>, after: Map<string, Buffer>): string {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "parser-attempt-diff-"));
   try {
-    return runGit(worktreePath, ["diff", "HEAD"]);
+    for (const [side, snapshot] of [
+      ["before", before],
+      ["after", after],
+    ] as const) {
+      mkdirSync(path.join(tmp, side));
+      for (const [file, content] of snapshot) {
+        const dest = path.join(tmp, side, file);
+        mkdirSync(path.dirname(dest), { recursive: true });
+        writeFileSync(dest, content);
+      }
+    }
+    let diff: string;
+    try {
+      diff = execFileSync(
+        "git",
+        [
+          "diff",
+          "--no-index",
+          "--no-ext-diff",
+          "--no-color",
+          "--binary",
+          "--no-renames",
+          "--",
+          "before",
+          "after",
+        ],
+        {
+          cwd: tmp,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+    } catch (error) {
+      // git diff exits 1 when differences exist; other errors are not evidence.
+      const result = error as { status?: number; stdout?: string };
+      if (result.status !== 1 || typeof result.stdout !== "string") throw error;
+      diff = result.stdout;
+    }
+    return diff
+      .split("\n")
+      .map((line) =>
+        /^(diff --git |--- |\+\+\+ )/.test(line)
+          ? line.replace(/([ab])\/(?:before|after)\//g, "$1/")
+          : line,
+      )
+      .join("\n");
   } finally {
-    runGit(worktreePath, ["reset", "--", ...untracked]);
+    if (process.platform === "darwin") execFileSync("/usr/bin/trash", [tmp]);
+    else rmSync(tmp, { recursive: true, force: true });
   }
 }
 
@@ -257,6 +301,7 @@ export function createPatchSandbox(
 
   const stagePath = mkdtempSync(path.join(os.tmpdir(), "parser-repair-stage-"));
   let baselineSnapshot = populateStageFromWorktree(worktreePath, stagePath, rootNodeModules);
+  let previousSnapshot: Map<string, Buffer> | undefined;
 
   const resetWorktree = (): void => {
     runGit(worktreePath, ["checkout", "--", "."]);
@@ -286,12 +331,19 @@ export function createPatchSandbox(
         }
       }
 
+      const diff = diffSnapshots(baselineSnapshot, currentSnapshot);
+      const changesFromPrevious = previousSnapshot
+        ? diffSnapshots(previousSnapshot, currentSnapshot)
+        : null;
+      previousSnapshot = currentSnapshot;
+
       if (changedFiles.length === 0) {
         return {
           allowed: false,
           changedFiles: [],
           violations: ["Repair Agent produced zero file modifications"],
-          diff: "",
+          diff,
+          changesFromPrevious,
         };
       }
 
@@ -310,7 +362,8 @@ export function createPatchSandbox(
           allowed: false,
           changedFiles,
           violations,
-          diff: "",
+          diff,
+          changesFromPrevious,
         };
       }
 
@@ -327,13 +380,12 @@ export function createPatchSandbox(
         }
       }
 
-      const untracked = listWorktreeUntracked(worktreePath);
-      const diff = captureFullUnifiedDiff(worktreePath, untracked);
       return {
         allowed: true,
         changedFiles,
         violations: [],
         diff,
+        changesFromPrevious,
       };
     },
 
@@ -342,42 +394,47 @@ export function createPatchSandbox(
       const vitestBin = path.join(worktreePath, "node_modules/.bin/vitest");
       const tsxBin = path.join(worktreePath, "node_modules/.bin/tsx");
 
-      try {
-        execFileSync(tscBin, ["--noEmit"], {
-          cwd: worktreePath,
-          encoding: "utf8",
-          stdio: ["ignore", "pipe", "pipe"],
-          timeout: 60_000,
-        });
-
-        const existingTests = unitTestFiles.filter((file) =>
-          existsSync(path.join(worktreePath, file)),
+      const checks: VerificationCheck[] = [
+        { name: "typecheck", status: "not-run", output: "" },
+        { name: "parser-tests", status: "not-run", output: "" },
+        { name: "fixtures", status: "not-run", output: "" },
+      ];
+      const errorOutput = (error: unknown): string => {
+        const result = error as { stdout?: unknown; stderr?: unknown };
+        return (
+          [result.stdout, result.stderr].filter(Boolean).map(String).join("\n") || String(error)
         );
-        if (existingTests.length > 0) {
-          execFileSync(vitestBin, ["run", ...existingTests], {
+      };
+      const existingTests = unitTestFiles.filter((file) =>
+        existsSync(path.join(worktreePath, file)),
+      );
+      for (const [index, bin, args] of [
+        [0, tscBin, ["--noEmit"]],
+        [1, vitestBin, ["run", ...existingTests]],
+      ] as const) {
+        if (index === 1 && existingTests.length === 0) continue;
+        const check = checks[index];
+        if (!check) continue;
+        try {
+          check.output = execFileSync(bin, [...args], {
             cwd: worktreePath,
             encoding: "utf8",
             stdio: ["ignore", "pipe", "pipe"],
             timeout: 60_000,
           });
+          check.status = "passed";
+        } catch (error) {
+          check.status = "failed";
+          check.output = errorOutput(error);
+          return {
+            passed: false,
+            verifications: [],
+            checks,
+            error: `Typecheck or Vitest suite failed (${check.name}): ${check.output.slice(0, 800)}`,
+          };
         }
-      } catch (err) {
-        const stderr =
-          typeof err === "object" && err !== null && "stderr" in err
-            ? String((err as { stderr?: unknown }).stderr ?? "").trim()
-            : "";
-        const stdout =
-          typeof err === "object" && err !== null && "stdout" in err
-            ? String((err as { stdout?: unknown }).stdout ?? "").trim()
-            : "";
-        const detail = stderr || stdout || (err instanceof Error ? err.message : String(err));
-        return {
-          passed: false,
-          verifications: [],
-          error: `Typecheck or Vitest suite failed: ${detail.slice(0, 800)}`,
-        };
       }
-
+      const fixtureCheck = checks[2] as VerificationCheck;
       try {
         const raw = execFileSync(
           tsxBin,
@@ -393,8 +450,12 @@ export function createPatchSandbox(
           allPassed: boolean;
           results: FixtureVerification[];
         };
-        return { passed: parsed.allPassed, verifications: parsed.results };
+        fixtureCheck.status = parsed.allPassed ? "passed" : "failed";
+        fixtureCheck.output = raw;
+        return { passed: parsed.allPassed, verifications: parsed.results, checks };
       } catch (err) {
+        fixtureCheck.status = "failed";
+        fixtureCheck.output = errorOutput(err);
         const stdout =
           typeof err === "object" && err !== null && "stdout" in err
             ? String((err as { stdout?: unknown }).stdout ?? "")
@@ -405,11 +466,12 @@ export function createPatchSandbox(
             .filter((r) => !r.healthy)
             .map((r) => `${r.name} (${r.role}): ${r.violations.join("; ")}`)
             .join(" | ");
-          return { passed: false, verifications: parsed.results, error: failedSummary };
+          return { passed: false, verifications: parsed.results, checks, error: failedSummary };
         } catch {
           return {
             passed: false,
             verifications: [],
+            checks,
             error: `Worktree fixture verifier crashed: ${err instanceof Error ? err.message : String(err)}`,
           };
         }

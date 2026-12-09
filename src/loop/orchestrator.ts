@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import type { AttemptRecord } from "./attempts";
 import { aggregateModelCalls, type CostSummary, type ModelCallRecord } from "./cost";
 import {
   createRunHandoff,
@@ -16,7 +17,12 @@ import {
   type ProviderMode,
   type RepairAgentAdapter,
 } from "./providers";
-import { createPatchSandbox, type FixtureVerification } from "./sandbox";
+import {
+  createPatchSandbox,
+  type FixtureVerification,
+  type SandboxChangeInspection,
+  type SandboxVerificationResult,
+} from "./sandbox";
 import { type SerpTriageResult, triageSerpHtml } from "./triage";
 
 export interface LoopOptions {
@@ -159,90 +165,122 @@ export function runRepairLoop(options: LoopOptions): LoopRunOutcome {
 
       attempts = attempt;
       sandbox.reset();
+      // These summaries must describe this attempt, even when it stops at an earlier gate.
+      lastAudit = undefined;
+      lastVerifications = [];
+      changedFiles = [];
+      lastDiff = "";
+      const startedAt = new Date().toISOString();
+      const feedbackReceived = [...failureHistory];
+      let inspection: SandboxChangeInspection | undefined;
+      let verification: SandboxVerificationResult | null = null;
+      let outcome: AttemptRecord["outcome"] = "agent-error";
 
-      let agentRes: ReturnType<RepairAgentAdapter["run"]>;
       try {
-        agentRes = repairAgent.run({
-          workspacePath: sandbox.stagePath,
-          prunedHtml: pruned?.prunedHtml ?? rawHtml,
-          violations: coverage.violations,
-          previousFailures: failureHistory,
+        let agentRes: ReturnType<RepairAgentAdapter["run"]>;
+        try {
+          agentRes = repairAgent.run({
+            workspacePath: sandbox.stagePath,
+            prunedHtml: pruned?.prunedHtml ?? rawHtml,
+            violations: coverage.violations,
+            previousFailures: failureHistory,
+            attempt,
+          });
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          failureHistory = [`Repair Agent runtime error on attempt ${attempt}: ${detail}`];
+          continue;
+        }
+
+        if (agentRes.provider !== "replay") {
+          modelCalls.push({
+            role: "repair-agent",
+            provider: agentRes.provider,
+            model: agentRes.model,
+            usage: agentRes.usage,
+            costUsd: agentRes.costUsd,
+            rateKey: agentRes.rateKey,
+            rate: agentRes.rate,
+          });
+        }
+
+        // Gate 1: Write-scope enforcement on staged workspace & sync into git worktree.
+        inspection = sandbox.inspectChanges();
+        changedFiles = inspection.changedFiles;
+        lastDiff = inspection.diff;
+        if (!inspection.allowed) {
+          outcome = "scope-rejected";
+          failureHistory = inspection.violations;
+          continue;
+        }
+
+        // Gate 2: Deterministic Verification (tsc + Vitest + exact expected outputs across baseline/target/holdout/promoted).
+        verification = sandbox.verify(fixtureAbsPath);
+        lastVerifications = verification.verifications;
+        if (!verification.passed) {
+          outcome = "verification-failed";
+          failureHistory = [verification.error ?? "Deterministic Verification failed"];
+          continue;
+        }
+
+        // Gate 3: Static diff pre-check + Fresh-context Patch Judge (live mode).
+        const sourceFiles = sandbox.readReviewContext();
+        const audit = auditPatchDiff({
+          rubricPath,
+          diff: inspection.diff,
+          sourceFiles,
+          verificationSummary: summarizeVerifications(verification.verifications),
+          llmJudge,
+          skipReason: options.mode === "replay" ? "replay mode (no live LLM invoked)" : undefined,
+        });
+        if (audit.llmJudge.status === "evaluated") {
+          modelCalls.push({
+            role: "patch-judge",
+            provider: audit.llmJudge.provider,
+            model: audit.llmJudge.model,
+            usage: audit.llmJudge.usage,
+            costUsd: audit.llmJudge.costUsd,
+            rateKey: audit.llmJudge.rateKey,
+            rate: audit.llmJudge.rate,
+          });
+        }
+        lastAudit = audit;
+
+        if (!audit.passed) {
+          outcome = audit.staticDiffCheck.passed ? "judge-rejected" : "static-rejected";
+          const failedStatic = audit.staticDiffCheck.criteria
+            .filter((c) => !c.passed)
+            .map((c) => `Static Check FAIL (${c.criterion}): ${c.reason}`);
+          const failedLlm =
+            audit.llmJudge.status === "evaluated"
+              ? audit.llmJudge.criteria
+                  .filter((c) => !c.passed)
+                  .map((c) => `Patch Judge FAIL (${c.criterion}): ${c.reason}`)
+              : [];
+          failureHistory = [...failedStatic, ...failedLlm];
+          continue;
+        }
+
+        succeeded = true;
+        outcome = "passed";
+        break;
+      } finally {
+        // Capture partial edits even if the Repair Agent throws, before any reset/cleanup.
+        inspection ??= sandbox.inspectChanges();
+        changedFiles = inspection.changedFiles;
+        lastDiff = inspection.diff;
+        handoff.recordAttempt({
           attempt,
-        });
-      } catch (err) {
-        const detail = err instanceof Error ? err.message : String(err);
-        failureHistory = [`Repair Agent runtime error on attempt ${attempt}: ${detail}`];
-        continue;
-      }
-
-      if (agentRes.provider !== "replay") {
-        modelCalls.push({
-          role: "repair-agent",
-          provider: agentRes.provider,
-          model: agentRes.model,
-          usage: agentRes.usage,
-          costUsd: agentRes.costUsd,
-          rateKey: agentRes.rateKey,
-          rate: agentRes.rate,
+          startedAt,
+          completedAt: new Date().toISOString(),
+          outcome,
+          feedbackReceived,
+          failures: outcome === "passed" ? [] : [...failureHistory],
+          inspection,
+          verification,
+          audit: lastAudit ?? null,
         });
       }
-
-      // Gate 1: Write-scope enforcement on staged workspace & sync into git worktree.
-      const inspection = sandbox.inspectChanges();
-      changedFiles = inspection.changedFiles;
-      lastDiff = inspection.diff;
-      if (!inspection.allowed) {
-        failureHistory = inspection.violations;
-        continue;
-      }
-
-      // Gate 2: Deterministic Verification (tsc + Vitest + exact expected outputs across baseline/target/holdout/promoted).
-      const verification = sandbox.verify(fixtureAbsPath);
-      lastVerifications = verification.verifications;
-      if (!verification.passed) {
-        failureHistory = [verification.error ?? "Deterministic Verification failed"];
-        continue;
-      }
-
-      // Gate 3: Static diff pre-check + Fresh-context Patch Judge (live mode).
-      const sourceFiles = sandbox.readReviewContext();
-      const audit = auditPatchDiff({
-        rubricPath,
-        diff: inspection.diff,
-        sourceFiles,
-        verificationSummary: summarizeVerifications(verification.verifications),
-        llmJudge,
-        skipReason: options.mode === "replay" ? "replay mode (no live LLM invoked)" : undefined,
-      });
-      if (audit.llmJudge.status === "evaluated") {
-        modelCalls.push({
-          role: "patch-judge",
-          provider: audit.llmJudge.provider,
-          model: audit.llmJudge.model,
-          usage: audit.llmJudge.usage,
-          costUsd: audit.llmJudge.costUsd,
-          rateKey: audit.llmJudge.rateKey,
-          rate: audit.llmJudge.rate,
-        });
-      }
-      lastAudit = audit;
-
-      if (!audit.passed) {
-        const failedStatic = audit.staticDiffCheck.criteria
-          .filter((c) => !c.passed)
-          .map((c) => `Static Check FAIL (${c.criterion}): ${c.reason}`);
-        const failedLlm =
-          audit.llmJudge.status === "evaluated"
-            ? audit.llmJudge.criteria
-                .filter((c) => !c.passed)
-                .map((c) => `Patch Judge FAIL (${c.criterion}): ${c.reason}`)
-            : [];
-        failureHistory = [...failedStatic, ...failedLlm];
-        continue;
-      }
-
-      succeeded = true;
-      break;
     }
 
     const costSummary = aggregateModelCalls(modelCalls);

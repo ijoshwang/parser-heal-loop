@@ -1,6 +1,12 @@
 import { execFileSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import {
+  type AttemptRecord,
+  fencedCode,
+  renderAttemptHistory,
+  writeAttemptRecord,
+} from "./attempts";
 import { type CostSummary, formatCostUsd, type ModelRate } from "./cost";
 import type { PatchAuditVerdict } from "./judge";
 import type { ProviderMode } from "./providers";
@@ -145,6 +151,7 @@ function writeRunArtifacts(
     audit?: PatchAuditVerdict;
     costSummary?: CostSummary;
     failures?: string[];
+    attemptHistory?: AttemptRecord[];
   },
 ): void {
   mkdirSync(artifactDir, { recursive: true });
@@ -157,6 +164,7 @@ function writeRunArtifacts(
         audit: payload.audit ?? null,
         costSummary: payload.costSummary ?? null,
         failures: payload.failures ?? [],
+        attemptHistory: payload.attemptHistory ?? [],
       },
       null,
       2,
@@ -330,12 +338,6 @@ function renderPrSkill(repoRoot: string, sections: Record<string, string>): stri
   return `${rendered.trim()}\n`;
 }
 
-function fencedCode(content: string, language: string): string {
-  const longest = Math.max(2, ...(content.match(/`+/g) ?? []).map((run) => run.length));
-  const fence = "`".repeat(longest + 1);
-  return `${fence}${language}\n${content.trimEnd()}\n${fence}`;
-}
-
 function buildCandidateReportMarkdown(input: {
   repoRoot: string;
   diff: string;
@@ -346,6 +348,7 @@ function buildCandidateReportMarkdown(input: {
   attempts: number;
   maxRetries: number;
   maxCostUsd: number;
+  attemptHistory: AttemptRecord[];
   costSummary: CostSummary;
   pruned: PrunedHtmlResult | null;
   before: CoverageReport;
@@ -432,7 +435,9 @@ function buildCandidateReportMarkdown(input: {
 - **After:** ${extractionLine(targetAfter)}
 - **Deterministic Verification:** Typecheck and parser/triage tests passed; ${exactCount}/${input.verifications.length} snapshots matched their expected JSON exactly.
 - **Patch review:** Static Diff Pre-Check ${input.audit.staticDiffCheck.passed ? "PASS" : "FAIL"}; LLM Patch Judge ${llmStatus.toUpperCase()}.
-- **Evidence limits:** ${missingExpected > 0 ? `${missingExpected} snapshot(s) have no expected JSON and received coverage checks only. ` : ""}Results cover the supplied Eval Cases; other layouts still need review.${input.attempts > 1 ? " Only the final verification and Judge outcomes are retained; earlier retry reasons are unavailable." : ""}
+- **Evidence limits:** ${missingExpected > 0 ? `${missingExpected} snapshot(s) have no expected JSON and received coverage checks only. ` : ""}Results cover the supplied Eval Cases; other layouts still need review.
+
+${renderAttemptHistory(input.attemptHistory, input.attempts)}
 
 <details>
 <summary>Verification matrix: baseline, target, holdout and promoted Eval Cases</summary>
@@ -542,6 +547,7 @@ export function createRunHandoff(config: RunHandoffConfig) {
   const publisher = config.publisher ?? githubCliPrPublisher;
   const runsDir = config.runsDir ?? path.dirname(config.ledgerPath);
   const artifactDir = path.join(runsDir, config.runId);
+  const attemptHistory: AttemptRecord[] = [];
 
   const baseEntry = (triage: SerpTriageResult) => ({
     runId: config.runId,
@@ -560,6 +566,11 @@ export function createRunHandoff(config: RunHandoffConfig) {
 
   return {
     artifactDir,
+
+    recordAttempt(record: AttemptRecord): void {
+      writeAttemptRecord(artifactDir, record);
+      attemptHistory.push(record);
+    },
 
     hasActiveCandidate(driftSignature: string): boolean {
       return hasActiveDriftSignature(
@@ -605,7 +616,7 @@ export function createRunHandoff(config: RunHandoffConfig) {
     },
 
     recordEscalation(input: EscalationInput): { entry: RunLedgerEntry; escalationReport: string } {
-      const escalationReport = buildEscalationReport({
+      const escalationReport = `${buildEscalationReport({
         runId: config.runId,
         fixtureName: config.fixtureName,
         driftSignature: input.triage.coverage.driftSignature,
@@ -613,7 +624,7 @@ export function createRunHandoff(config: RunHandoffConfig) {
         attempts: input.attempts,
         costSummary: input.costSummary,
         failures: input.failures,
-      });
+      })}\n\n${renderAttemptHistory(attemptHistory, input.attempts)}`;
       const entry: RunLedgerEntry = {
         ...baseEntry(input.triage),
         attempts: input.attempts,
@@ -635,6 +646,7 @@ export function createRunHandoff(config: RunHandoffConfig) {
         audit: input.audit,
         costSummary: input.costSummary,
         failures: input.failures,
+        attemptHistory,
       });
       appendLedgerEntry(config.ledgerPath, entry);
       return { entry, escalationReport };
@@ -654,6 +666,7 @@ export function createRunHandoff(config: RunHandoffConfig) {
         driftSignature: input.triage.coverage.driftSignature,
         mode: config.mode,
         attempts: input.attempts,
+        attemptHistory,
         maxRetries: config.maxRetries,
         maxCostUsd: config.maxCostUsd,
         costSummary: input.costSummary,
@@ -700,6 +713,7 @@ export function createRunHandoff(config: RunHandoffConfig) {
         verifications: input.verifications,
         audit: input.audit,
         costSummary: input.costSummary,
+        attemptHistory,
       });
       appendLedgerEntry(config.ledgerPath, entry);
       return { entry, prTitle, prBody };

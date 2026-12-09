@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -12,6 +13,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import type { AttemptRecord } from "../src/loop/attempts";
 import { parseCliArgs } from "../src/loop/cli";
 import {
   aggregateModelCalls,
@@ -567,6 +569,13 @@ describe("Repair Loop Orchestrator (Run Artifacts, Honest Dedup, Exception Safet
       expect(outcome.entry.llmJudgeStatus).toBe("pass");
       expect(outcome.entry.estimatedCostUsd).toBeCloseTo(0.01855, 5);
       expect(seenFailures[1]?.[0]).toContain("Write-scope violation");
+      const rejected = JSON.parse(
+        readFileSync(path.join(outcome.artifactDir, "attempts/01/result.json"), "utf8"),
+      ) as AttemptRecord;
+      expect(rejected.outcome).toBe("scope-rejected");
+      expect(rejected.inspection.diff).toContain("+// illegal");
+      expect(rejected.verification).toBeNull();
+      expect(rejected.audit).toBeNull();
       expect(outcome.prBody).toContain("Applied model rates:");
       expect(outcome.prBody).toContain(
         "`gpt-5.3-codex` ($1.75 in / $0.175 cached / $14 out per 1M)",
@@ -584,6 +593,327 @@ describe("Repair Loop Orchestrator (Run Artifacts, Honest Dedup, Exception Safet
         });
         expect(branchFiles).not.toContain("dirty-uncommitted.txt");
       }
+    });
+  });
+
+  it("persists Judge rejection before retry and publishes the actual revision with reassessment", () => {
+    withRepairRepo((tmpRepo, runsDir, ledgerPath) => {
+      let firstRecord = "";
+      let firstPatch = "";
+      const rejection =
+        "Pagination copies an unvalidated href, so next_url can contain a javascript: URL.";
+      const improvement =
+        "Pagination now accepts only HTTP(S) URLs; unsupported protocols return null.";
+      // biome-ignore lint/suspicious/noTemplateCurlyInString: literal source code for the candidate patch
+      const unsafeLine = 'nextUrl = href.startsWith("/") ? `https://www.google.com${href}` : href;';
+      const safeLines =
+        'const candidate = new URL(href, "https://www.google.com");\n      nextUrl = ["http:", "https:"].includes(candidate.protocol) ? candidate.href : null;';
+      const agent: RepairAgentAdapter = {
+        name: "scripted-retry",
+        run(ctx) {
+          if (ctx.attempt === 2) {
+            const run = readdirSync(runsDir).find((name) => name !== "ledger.local.jsonl");
+            const attemptDir = path.join(runsDir, run ?? "missing", "attempts/01");
+            firstRecord = readFileSync(path.join(attemptDir, "result.json"), "utf8");
+            firstPatch = readFileSync(path.join(attemptDir, "candidate.patch"), "utf8");
+            expect(firstRecord).toContain(rejection);
+            expect(firstPatch).toContain('a[data-nav="next-page"][href]');
+            expect(ctx.previousFailures).toEqual([
+              `Patch Judge FAIL (No Silent Security or Redirect Hacks): ${rejection}`,
+            ]);
+          }
+          const result = replayRepairAgentAdapter.run(ctx);
+          if (ctx.attempt === 2) {
+            const file = path.join(ctx.workspacePath, "src/parser/google-serp.ts");
+            const original = readFileSync(file, "utf8");
+            expect(original).toContain(unsafeLine);
+            writeFileSync(file, original.replace(unsafeLine, safeLines));
+          }
+          return result;
+        },
+      };
+      let judgeCalls = 0;
+      const judge: LlmJudgeAdapter = {
+        name: "scripted-judge",
+        audit(prompt) {
+          judgeCalls++;
+          const passed = judgeCalls === 2;
+          expect(prompt).toContain(passed ? safeLines : unsafeLine);
+          return {
+            rawOutput: JSON.stringify({
+              passed,
+              criteria: REQUIRED_JUDGE_CRITERIA.map((criterion) => ({
+                criterion,
+                passed: criterion === "No Silent Security or Redirect Hacks" ? passed : true,
+                reason:
+                  criterion === "No Silent Security or Redirect Hacks"
+                    ? passed
+                      ? improvement
+                      : rejection
+                    : "Checked in this scripted test.",
+              })),
+            }),
+            model: null,
+            usage: null,
+            costUsd: null,
+            rateKey: null,
+            rate: null,
+          };
+        },
+      };
+      let publishedBody = "";
+      const outcome = runRepairLoop({
+        repoRoot: tmpRepo,
+        fixturePath: path.join(tmpRepo, "fixtures/scenarios/google-v2-layout-drift.html"),
+        mode: "codex",
+        maxRetries: 2,
+        ledgerPath,
+        runsDir,
+        openPr: true,
+        repairAgent: agent,
+        llmJudge: judge,
+        prPublisher: {
+          publish({ body }) {
+            const run = readdirSync(runsDir).find((name) => name !== "ledger.local.jsonl");
+            expect(
+              existsSync(path.join(runsDir, run ?? "missing", "attempts/02/result.json")),
+            ).toBe(true);
+            publishedBody = body;
+            return "https://github.com/example/parser-heal-loop/pull/43";
+          },
+        },
+      });
+      expect(outcome.entry.finalStatus, outcome.escalationReport).toBe("PR_OPENED");
+      expect(judgeCalls).toBe(2);
+      const history = JSON.parse(
+        readFileSync(path.join(outcome.artifactDir, "result.json"), "utf8"),
+      ).attemptHistory as AttemptRecord[];
+      expect(history.map((record) => record.outcome)).toEqual(["judge-rejected", "passed"]);
+      expect(
+        history.every((record) =>
+          record.verification?.verifications.every((result) => result.exactMatch === true),
+        ),
+      ).toBe(true);
+      expect(history[0]?.verification?.checks.map((check) => check.status)).toEqual([
+        "passed",
+        "passed",
+        "passed",
+      ]);
+      expect(readFileSync(path.join(outcome.artifactDir, "attempts/01/result.json"), "utf8")).toBe(
+        firstRecord,
+      );
+      expect(
+        readFileSync(path.join(outcome.artifactDir, "attempts/01/candidate.patch"), "utf8"),
+      ).toBe(firstPatch);
+      const revision = readFileSync(
+        path.join(outcome.artifactDir, "attempts/02/changes-from-previous.patch"),
+        "utf8",
+      );
+      expect(revision).toContain(`-      ${unsafeLine}`);
+      expect(revision).toContain(
+        '+      nextUrl = ["http:", "https:"].includes(candidate.protocol)',
+      );
+      expect(revision).not.toContain("diff --git a/src/parser/selectors.ts");
+      expect(publishedBody).toBe(outcome.prBody);
+      expect(publishedBody).toContain("Attempt 1 — JUDGE-REJECTED");
+      expect(publishedBody).toContain(rejection);
+      expect(publishedBody).toContain(`FAIL → PASS. ${improvement}`);
+      expect(publishedBody).toContain(revision);
+      expect(publishedBody).not.toContain("retry reasons are unavailable");
+      // Both saved patches must reconstruct the actual candidates, and their delta must apply.
+      const reconstruction = path.join(tmpRepo, "runs/reconstructed");
+      mkdirSync(reconstruction);
+      cpSync(path.join(tmpRepo, "src"), path.join(reconstruction, "src"), { recursive: true });
+      execFileSync("git", ["init"], { cwd: reconstruction, stdio: "ignore" });
+      execFileSync(
+        "git",
+        ["apply", path.join(outcome.artifactDir, "attempts/01/candidate.patch")],
+        { cwd: reconstruction },
+      );
+      execFileSync(
+        "git",
+        ["apply", path.join(outcome.artifactDir, "attempts/02/changes-from-previous.patch")],
+        { cwd: reconstruction },
+      );
+      expect(
+        readFileSync(path.join(reconstruction, "src/parser/google-serp.ts"), "utf8"),
+      ).toContain(safeLines);
+      for (const file of ["src/parser/google-serp.ts", "src/parser/selectors.ts"]) {
+        expect(readFileSync(path.join(reconstruction, file), "utf8")).toBe(
+          execFileSync("git", ["show", `${outcome.entry.branchName}:${file}`], {
+            cwd: tmpRepo,
+            encoding: "utf8",
+          }),
+        );
+      }
+    });
+  });
+
+  it("keeps partial crash edits without carrying previous verification or Judge results forward", () => {
+    withRepairRepo((tmpRepo, runsDir, ledgerPath) => {
+      const outcome = runRepairLoop({
+        repoRoot: tmpRepo,
+        fixturePath: path.join(tmpRepo, "fixtures/scenarios/google-v2-layout-drift.html"),
+        mode: "codex",
+        maxRetries: 2,
+        ledgerPath,
+        runsDir,
+        repairAgent: {
+          name: "partial-crash",
+          run(ctx) {
+            const result = replayRepairAgentAdapter.run(ctx);
+            if (ctx.attempt === 2) {
+              writeFileSync(
+                path.join(ctx.workspacePath, "src/parser/partial.ts"),
+                "// partial edit before crash\n",
+              );
+              throw new Error("provider stopped after partial edit");
+            }
+            return result;
+          },
+        },
+        llmJudge: {
+          name: "rejecting-judge",
+          audit() {
+            return {
+              rawOutput: makeValidJudgeJson(false),
+              model: null,
+              usage: null,
+              costUsd: null,
+              rateKey: null,
+              rate: null,
+            };
+          },
+        },
+      });
+      expect(outcome.entry.finalStatus).toBe("ESCALATED_FAIL_CLOSED");
+      expect(outcome.entry.llmJudgeStatus).toBeNull();
+      expect(outcome.verifications).toEqual([]);
+      const result = JSON.parse(
+        readFileSync(path.join(outcome.artifactDir, "result.json"), "utf8"),
+      );
+      expect(result.attemptHistory[0].audit.passed).toBe(false);
+      expect(result.attemptHistory[1].audit).toBeNull();
+      expect(result.attemptHistory[1].verification).toBeNull();
+      expect(result.attemptHistory[1].inspection.diff).toContain("partial edit before crash");
+      expect(outcome.escalationReport).toContain("LLM Judge NOT RUN");
+    });
+  });
+
+  it("distinguishes a static rejection from a Judge that was never invoked", () => {
+    withRepairRepo((tmpRepo, runsDir, ledgerPath) => {
+      const outcome = runRepairLoop({
+        repoRoot: tmpRepo,
+        fixturePath: path.join(tmpRepo, "fixtures/scenarios/google-v2-layout-drift.html"),
+        mode: "codex",
+        maxRetries: 1,
+        ledgerPath,
+        runsDir,
+        repairAgent: {
+          name: "hardcoded-agent",
+          run(ctx) {
+            const result = replayRepairAgentAdapter.run(ctx);
+            writeFileSync(
+              path.join(ctx.workspacePath, "src/parser/hardcoded.ts"),
+              'export const title = "Google Flights API";\n',
+            );
+            return result;
+          },
+        },
+        llmJudge: {
+          name: "must-not-run",
+          audit() {
+            throw new Error("Judge should not run");
+          },
+        },
+      });
+      const record = JSON.parse(
+        readFileSync(path.join(outcome.artifactDir, "attempts/01/result.json"), "utf8"),
+      ) as AttemptRecord;
+      expect(record.outcome).toBe("static-rejected");
+      expect(record.verification?.passed).toBe(true);
+      expect(record.audit?.llmJudge.status).toBe("skipped");
+      expect(record.failures.join(" ")).toContain("Static Check FAIL");
+      expect(outcome.escalationReport).toContain("LLM Judge SKIPPED");
+    });
+  });
+
+  it("retains the rejected attempt when the cost ceiling prevents another attempt", () => {
+    withRepairRepo((tmpRepo, runsDir, ledgerPath) => {
+      const outcome = runRepairLoop({
+        repoRoot: tmpRepo,
+        fixturePath: path.join(tmpRepo, "fixtures/scenarios/google-v2-layout-drift.html"),
+        mode: "codex",
+        maxRetries: 2,
+        maxCostUsd: 0.01,
+        ledgerPath,
+        runsDir,
+        repairAgent: {
+          name: "budgeted-agent",
+          run(ctx) {
+            replayRepairAgentAdapter.run(ctx);
+            writeFileSync(
+              path.join(ctx.workspacePath, "tests/parser.test.ts"),
+              "// rejected edit\n",
+            );
+            return {
+              provider: "scripted",
+              model: null,
+              usage: null,
+              costUsd: 0.02,
+              rateKey: null,
+              rate: null,
+              notes: "test cost",
+            };
+          },
+        },
+        llmJudge: null,
+      });
+      expect(outcome.entry.attempts).toBe(1);
+      expect(outcome.entry.finalStatus).toBe("ESCALATED_FAIL_CLOSED");
+      const result = JSON.parse(
+        readFileSync(path.join(outcome.artifactDir, "result.json"), "utf8"),
+      );
+      expect(result.attemptHistory).toHaveLength(1);
+      expect(result.failures.join(" ")).toContain("before attempt 2");
+      expect(result.attemptHistory[0].failures.join(" ")).not.toContain("cost ceiling");
+      expect(existsSync(path.join(outcome.artifactDir, "attempts/02"))).toBe(false);
+    });
+  });
+
+  it("records failed typecheck output and leaves later checks unrun", () => {
+    withRepairRepo((tmpRepo, runsDir, ledgerPath) => {
+      const outcome = runRepairLoop({
+        repoRoot: tmpRepo,
+        fixturePath: path.join(tmpRepo, "fixtures/scenarios/google-v2-layout-drift.html"),
+        mode: "replay",
+        maxRetries: 1,
+        ledgerPath,
+        runsDir,
+        repairAgent: {
+          name: "invalid-types",
+          run(ctx) {
+            const result = replayRepairAgentAdapter.run(ctx);
+            writeFileSync(
+              path.join(ctx.workspacePath, "src/parser/broken.ts"),
+              "export const broken: number = 'wrong';\n",
+            );
+            return result;
+          },
+        },
+      });
+      const record = JSON.parse(
+        readFileSync(path.join(outcome.artifactDir, "attempts/01/result.json"), "utf8"),
+      ) as AttemptRecord;
+      expect(record.outcome).toBe("verification-failed");
+      expect(record.verification?.checks.map((check) => check.status)).toEqual([
+        "failed",
+        "not-run",
+        "not-run",
+      ]);
+      expect(record.verification?.checks[0]?.output).toContain("TS2322");
+      expect(record.audit).toBeNull();
+      expect(record.inspection.diff).toContain("broken.ts");
     });
   });
 
@@ -628,6 +958,14 @@ describe("Repair Loop Orchestrator (Run Artifacts, Honest Dedup, Exception Safet
       });
       expect(publishFail.entry.finalStatus).toBe("ESCALATED_FAIL_CLOSED");
       expect(publishFail.escalationReport).toContain("gh auth login required");
+      expect(existsSync(path.join(publishFail.artifactDir, "attempts/01/candidate.patch"))).toBe(
+        true,
+      );
+      expect(
+        JSON.parse(
+          readFileSync(path.join(publishFail.artifactDir, "attempts/01/result.json"), "utf8"),
+        ).outcome,
+      ).toBe("passed");
       expect(existsSync(path.join(publishFail.artifactDir, "candidate.patch"))).toBe(true);
     });
   });
