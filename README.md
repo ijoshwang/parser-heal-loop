@@ -53,6 +53,8 @@ npm run loop:run -- --fixture fixtures/scenarios/google-v2-layout-drift.html --m
 
 Pass `--open-pr` to push the verified branch and open a **Draft PR** via `gh pr create --draft` for human review, or `--keep-branch` to retain the verified local branch without pushing. Optional flags include `--model <name>`, `--judge-model <name>`, `--max-retries <int>`, and `--max-cost-usd <number>`.
 
+See [PR #2](https://github.com/ijoshwang/parser-heal-loop/pull/2) for a live Draft PR generated end-to-end by `codex` (isolated **Repair Agent**, exact **Deterministic Verification**, static diff pre-check, and fresh-context LLM **Patch Judge**).
+
 ## Promoting Human-Reviewed Eval Cases
 
 When a human reviewer refines a patch for a new edge case, promote that **SERP Snapshot** into `evals/promoted/` in two explicit steps:
