@@ -26,7 +26,7 @@ export const CLI_USAGE = [
   "",
   "Options:",
   "  --fixture <path>         SERP Snapshot HTML path (default: fixtures/scenarios/google-v2-layout-drift.html)",
-  "  --mode <mode>            Provider mode: replay | codex | claude (default: codex)",
+  "  --mode <mode>            Provider mode: replay | codex | claude (default: replay)",
   "  --model <name>           Model override for Repair Agent (live modes)",
   "  --judge-model <name>     Model override for Patch Judge (live modes)",
   "  --max-retries <int>      Maximum repair attempts (positive integer, default: 2)",
@@ -42,7 +42,7 @@ export const CLI_USAGE = [
 export function parseCliArgs(argv: string[]): ParsedCliArgs {
   const result: ParsedCliArgs = {
     fixture: "fixtures/scenarios/google-v2-layout-drift.html",
-    mode: "codex",
+    mode: "replay",
     openPr: false,
     keepBranch: false,
     ignoreDedup: false,

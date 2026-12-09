@@ -18,12 +18,12 @@ Replay runs the supplied scenarios using a predefined patch, with no model calls
 
 ## Run with a coding agent
 
-Codex CLI is the default. Install and authenticate it, then run:
+Install and authenticate Codex CLI, then run:
 
 ```sh
 npm run loop:run -- \
   --fixture fixtures/scenarios/google-v2-layout-drift.html \
-  --print-pr
+  --mode codex --print-pr
 ```
 
 Use `--mode claude` for Claude Code. By default, results stay local. Add `--open-pr` to push the verified branch and create a Draft PR; this requires authenticated `gh` and repository write access. Merging remains a human decision.
