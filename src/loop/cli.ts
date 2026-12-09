@@ -1,6 +1,6 @@
 import path from "node:path";
-import type { ActorMode } from "./actors.js";
 import { runSelfHealingLoop } from "./orchestrator.js";
+import type { ProviderMode } from "./providers.js";
 
 function parseArgs(argv: string[]): Record<string, string | boolean> {
   const args: Record<string, string | boolean> = {};
@@ -23,12 +23,15 @@ function parseArgs(argv: string[]): Record<string, string | boolean> {
 
 function printScenarioResult(label: string, outcome: ReturnType<typeof runSelfHealingLoop>): void {
   const { entry } = outcome;
+  const prunedLine =
+    entry.prunedHtmlTokens > 0
+      ? `${entry.rawHtmlTokens} -> ${entry.prunedHtmlTokens} est. tokens (-${entry.tokenReductionPct}%)`
+      : `skipped (${entry.rawHtmlTokens} raw est. tokens; zero-LLM short-circuit)`;
+
   console.log(`\n=== ${label} ===`);
   console.log(`Fixture:        ${entry.fixture}`);
   console.log(`Classification: ${entry.classification} (signature: ${entry.driftSignature})`);
-  console.log(
-    `HTML Pruned:    ${entry.rawHtmlTokens} -> ${entry.prunedHtmlTokens} est. tokens (-${entry.tokenReductionPct}%)`,
-  );
+  console.log(`HTML Pruned:    ${prunedLine}`);
   console.log(
     `Execution:      mode=${entry.mode} attempts=${entry.attempts} cost=$${entry.estimatedCostUsd.toFixed(2)} judge=${entry.judgePassed === null ? "skipped" : entry.judgePassed ? "PASS" : "FAIL"}`,
   );
@@ -67,7 +70,7 @@ function main(): void {
   }
 
   const fixture = typeof args.fixture === "string" ? args.fixture : "fixtures/google-v2-dom-drift.html";
-  const mode = (typeof args.mode === "string" ? args.mode : "replay") as ActorMode;
+  const mode = (typeof args.mode === "string" ? args.mode : "replay") as ProviderMode;
   const openPr = Boolean(args["open-pr"]);
   const keepBranch = Boolean(args["keep-branch"]);
   const ignoreDedup = Boolean(args["ignore-dedup"]);

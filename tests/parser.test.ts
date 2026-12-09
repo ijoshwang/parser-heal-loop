@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { evaluateHtmlCoverage } from "../src/loop/detect.js";
+import { evaluateHtmlCoverage } from "../src/loop/triage.js";
 import { parseGoogleSerp } from "../src/parser/google-serp.js";
 import { GoogleSerpSchema } from "../src/schema/google-serp.js";
 

@@ -1,22 +1,13 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { evaluateHtmlCoverage } from "./detect.js";
+import type { FixtureRole, FixtureVerification } from "./sandbox.js";
+import { evaluateHtmlCoverage } from "./triage.js";
 
 /**
- * Executed INSIDE the isolated git worktree as a fresh Node/tsx process so the
- * newly patched `src/parser/**` modules are imported cleanly without cache staleness.
+ * Internal child-process entrypoint invoked by PatchSandbox.verify().
+ * Runs inside the isolated git worktree as a fresh Node/tsx process so patched
+ * `src/parser/**` modules are imported cleanly without ESM cache staleness.
  */
-interface FixtureVerification {
-  name: string;
-  role: "legacy-v1" | "drifted-target" | "unseen-holdout" | "promoted-regression";
-  healthy: boolean;
-  organicCount: number;
-  cleanLinkRate: number;
-  aiOverviewExtracted: boolean;
-  paginationNextPresent: boolean;
-  violations: string[];
-}
-
 function main(): void {
   const targetFixture = process.argv[2];
   if (!targetFixture) {
@@ -25,7 +16,7 @@ function main(): void {
   }
 
   const repoRoot = process.cwd();
-  const checks: Array<{ file: string; role: FixtureVerification["role"] }> = [
+  const checks: Array<{ file: string; role: FixtureRole }> = [
     { file: path.join(repoRoot, "fixtures/google-v1-healthy.html"), role: "legacy-v1" },
     { file: path.resolve(targetFixture), role: "drifted-target" },
     { file: path.join(repoRoot, "fixtures/google-v2-holdout.html"), role: "unseen-holdout" },

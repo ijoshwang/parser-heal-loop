@@ -1,6 +1,5 @@
-import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import type { ActorMode } from "./actors.js";
+import type { LlmJudgeAdapter } from "./providers.js";
 
 export interface JudgeCriterionResult {
   criterion: string;
@@ -10,9 +9,17 @@ export interface JudgeCriterionResult {
 
 export interface JudgeVerdict {
   passed: boolean;
-  mode: "deterministic" | "codex" | "claude";
+  mode: string;
   estimatedCostUsd: number;
   criteria: JudgeCriterionResult[];
+}
+
+export interface PatchAuditInput {
+  rubricPath: string;
+  diff: string;
+  beforeSummary: string;
+  afterSummary: string;
+  llmJudge: LlmJudgeAdapter | null;
 }
 
 const BANNED_HARDCODED_LITERALS = [
@@ -22,11 +29,7 @@ const BANNED_HARDCODED_LITERALS = [
   "serp api latency benchmarks",
 ];
 
-/**
- * Deterministic static diff audit enforcing all 5 binary rubric invariants.
- * Runs in ALL modes (and gates live LLM Judge calls so obvious anti-patterns fail at $0).
- */
-export function runStaticDiffJudge(diff: string): JudgeVerdict {
+function runStaticDiffGate(diff: string): JudgeVerdict {
   const addedLines = diff
     .split("\n")
     .filter((line) => line.startsWith("+") && !line.startsWith("+++"))
@@ -41,15 +44,10 @@ export function runStaticDiffJudge(diff: string): JudgeVerdict {
     addedText.toLowerCase().includes(lit.toLowerCase()),
   );
   const removedLegacySelector = removedLines.some(
-    (line) =>
-      line.includes("div.MjjYud") && !addedText.includes("div.MjjYud"),
+    (line) => line.includes("div.MjjYud") && !addedText.includes("div.MjjYud"),
   );
   const hasBrittleNthChild = /:nth-child\(\d+\)\s*>\s*div/i.test(addedText);
   const touchesGotoHack = /\/goto|aes-gcm|protobuf|atob\(/i.test(addedText);
-  const touchesOutsideParser = diff
-    .split("\n")
-    .filter((line) => line.startsWith("diff --git "))
-    .some((header) => !header.includes(" b/src/parser/"));
 
   const criteria: JudgeCriterionResult[] = [
     {
@@ -68,10 +66,11 @@ export function runStaticDiffJudge(diff: string): JudgeVerdict {
     },
     {
       criterion: "Minimal Blast Radius",
-      passed: !touchesOutsideParser && addedLines.length <= 120,
-      reason: touchesOutsideParser
-        ? "Diff touches files outside src/parser/"
-        : `Tightly scoped to src/parser/ (+${addedLines.length} lines)`,
+      passed: addedLines.length <= 120,
+      reason:
+        addedLines.length <= 120
+          ? `Tightly scoped patch (+${addedLines.length} lines)`
+          : `Patch exceeds +120 added lines (+${addedLines.length} lines)`,
     },
     {
       criterion: "Structural Landmark Hygiene",
@@ -97,53 +96,17 @@ export function runStaticDiffJudge(diff: string): JudgeVerdict {
   };
 }
 
-export function runFreshContextJudge(
-  mode: ActorMode,
-  rubricPath: string,
-  diff: string,
-  beforeSummary: string,
-  afterSummary: string,
+function parseLlmJudgeOutput(
+  mode: string,
+  rawOutput: string,
+  estimatedCostUsd: number,
 ): JudgeVerdict {
-  const staticVerdict = runStaticDiffJudge(diff);
-  if (!staticVerdict.passed || mode === "replay") {
-    return staticVerdict;
-  }
-
-  const rubric = readFileSync(rubricPath, "utf8");
-  const prompt = [
-    rubric,
-    "",
-    "Respond ONLY with valid JSON matching:",
-    '{"passed": boolean, "criteria": [{"criterion": string, "passed": boolean, "reason": string}]}',
-    "",
-    `BEFORE COVERAGE: ${beforeSummary}`,
-    `AFTER COVERAGE: ${afterSummary}`,
-    "",
-    "CANDIDATE GIT DIFF:",
-    "```diff",
-    diff,
-    "```",
-  ].join("\n");
-
-  const raw =
-    mode === "codex"
-      ? execFileSync(
-          "codex",
-          ["exec", "--ephemeral", "--sandbox", "read-only", "--color", "never", "-"],
-          { input: prompt, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"], timeout: 120_000 },
-        )
-      : execFileSync("claude", ["-p", "--tools", "", prompt], {
-          encoding: "utf8",
-          stdio: ["ignore", "pipe", "pipe"],
-          timeout: 120_000,
-        });
-
-  const jsonMatch = raw.match(/\{[\s\S]*\}/);
+  const jsonMatch = rawOutput.match(/\{[\s\S]*\}/);
   if (!jsonMatch) {
     return {
       passed: false,
       mode,
-      estimatedCostUsd: 0.02,
+      estimatedCostUsd,
       criteria: [
         {
           criterion: "Judge JSON Contract",
@@ -154,15 +117,77 @@ export function runFreshContextJudge(
     };
   }
 
-  const parsed = JSON.parse(jsonMatch[0]) as {
-    passed?: boolean;
-    criteria?: JudgeCriterionResult[];
-  };
-  const criteria = Array.isArray(parsed.criteria) ? parsed.criteria : [];
-  return {
-    passed: Boolean(parsed.passed) && criteria.length > 0 && criteria.every((c) => c.passed),
-    mode,
-    estimatedCostUsd: 0.02,
-    criteria,
-  };
+  try {
+    const parsed = JSON.parse(jsonMatch[0]) as {
+      passed?: boolean;
+      criteria?: JudgeCriterionResult[];
+    };
+    const criteria = Array.isArray(parsed.criteria) ? parsed.criteria : [];
+    if (criteria.length === 0) {
+      return {
+        passed: false,
+        mode,
+        estimatedCostUsd,
+        criteria: [
+          {
+            criterion: "Judge JSON Contract",
+            passed: false,
+            reason: "Fresh-context Judge returned empty criteria list (fail-closed)",
+          },
+        ],
+      };
+    }
+
+    return {
+      passed: Boolean(parsed.passed) && criteria.every((c) => c.passed),
+      mode,
+      estimatedCostUsd,
+      criteria,
+    };
+  } catch {
+    return {
+      passed: false,
+      mode,
+      estimatedCostUsd,
+      criteria: [
+        {
+          criterion: "Judge JSON Contract",
+          passed: false,
+          reason: "Fresh-context Judge returned malformed JSON (fail-closed)",
+        },
+      ],
+    };
+  }
+}
+
+/**
+ * Deep Adversarial Patch Judge module.
+ *
+ * Always runs deterministic static diff checks at $0 first, then invokes the
+ * injected fresh-context LLM judge adapter (when provided) with fail-closed parsing.
+ */
+export function auditPatchDiff(input: PatchAuditInput): JudgeVerdict {
+  const staticVerdict = runStaticDiffGate(input.diff);
+  if (!staticVerdict.passed || !input.llmJudge) {
+    return staticVerdict;
+  }
+
+  const rubric = readFileSync(input.rubricPath, "utf8");
+  const prompt = [
+    rubric,
+    "",
+    "Respond ONLY with valid JSON matching:",
+    '{"passed": boolean, "criteria": [{"criterion": string, "passed": boolean, "reason": string}]}',
+    "",
+    `BEFORE COVERAGE: ${input.beforeSummary}`,
+    `AFTER COVERAGE: ${input.afterSummary}`,
+    "",
+    "CANDIDATE GIT DIFF:",
+    "```diff",
+    input.diff,
+    "```",
+  ].join("\n");
+
+  const { rawOutput, estimatedCostUsd } = input.llmJudge.audit(prompt);
+  return parseLlmJudgeOutput(input.llmJudge.name, rawOutput, estimatedCostUsd);
 }

@@ -1,6 +1,6 @@
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { evaluateHtmlCoverage } from "./detect.js";
+import { evaluateHtmlCoverage } from "./triage.js";
 
 /**
  * Eval Flywheel CLI:
@@ -27,7 +27,7 @@ function main(): void {
   const rawName = args.name;
 
   if (!htmlPath || !rawName) {
-    console.error("Usage: pnpm eval:promote -- --html <snapshot.html> --name <slug>");
+    console.error("Usage: npm run eval:promote -- --html <snapshot.html> --name <slug>");
     process.exit(2);
   }
 
