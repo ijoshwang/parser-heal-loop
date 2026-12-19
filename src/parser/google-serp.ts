@@ -1,8 +1,14 @@
 import * as cheerio from "cheerio";
-import type { AiOverview, GoogleSerpOutput, OrganicResult } from "../schema/google-serp";
+import {
+  type AiOverview,
+  CleanExternalUrlSchema,
+  type GoogleSerpOutput,
+  type OrganicResult,
+} from "../schema/google-serp";
 import { GOOGLE_SERP_SELECTORS } from "./selectors";
 
 type CheerioSelection = ReturnType<cheerio.CheerioAPI>;
+const GOOGLE_ORIGIN = "https://www.google.com";
 
 function firstMatchingElements($: cheerio.CheerioAPI, selectors: string[]): CheerioSelection {
   for (const selector of selectors) {
@@ -24,25 +30,35 @@ function firstText($root: CheerioSelection, selectors: string[]): string {
   return "";
 }
 
-function firstHref($root: CheerioSelection, selectors: string[]): string {
+function firstOutboundUrl($root: CheerioSelection, selectors: string[]): string {
   for (const selector of selectors) {
-    const href = $root.find(selector).first().attr("href")?.trim() ?? "";
-    if (href.length > 0) {
-      return href;
+    for (const anchor of $root.find(selector).toArray()) {
+      const href = unwrapOutboundUrl(anchor.attribs.href ?? "");
+      if (href) {
+        return href;
+      }
     }
   }
   return "";
 }
 
 export function unwrapOutboundUrl(rawHref: string): string {
-  const trimmed = rawHref.trim();
-  if (!trimmed) {
+  const href = rawHref.trim();
+  try {
+    const absoluteHref = href.startsWith("/") ? new URL(href, GOOGLE_ORIGIN).href : href;
+    const parsed = new URL(absoluteHref);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return "";
+    }
+
+    const target =
+      parsed.pathname === "/url" && /(^|\.)google\.com$/i.test(parsed.hostname)
+        ? (parsed.searchParams.get("q")?.trim() ?? "")
+        : absoluteHref;
+    return CleanExternalUrlSchema.safeParse(target).success ? target : "";
+  } catch {
     return "";
   }
-  if (trimmed.startsWith("/")) {
-    return `https://www.google.com${trimmed}`;
-  }
-  return trimmed;
 }
 
 function extractDomain(url: string): string {
@@ -70,8 +86,7 @@ export function parseGoogleSerp(html: string): GoogleSerpOutput {
   cards.each((_idx, el) => {
     const $card = $(el);
     const title = firstText($card, GOOGLE_SERP_SELECTORS.organicTitle);
-    const rawHref = firstHref($card, GOOGLE_SERP_SELECTORS.organicLink);
-    const link = unwrapOutboundUrl(rawHref);
+    const link = firstOutboundUrl($card, GOOGLE_SERP_SELECTORS.organicLink);
     const snippetText = firstText($card, GOOGLE_SERP_SELECTORS.organicSnippet);
 
     if (title && link) {
@@ -91,30 +106,20 @@ export function parseGoogleSerp(html: string): GoogleSerpOutput {
     const summary = firstText($aiRoot, GOOGLE_SERP_SELECTORS.aiOverviewSummary);
     const citations: AiOverview["citations"] = [];
     for (const selector of GOOGLE_SERP_SELECTORS.aiOverviewCitation) {
-      const $links = $aiRoot.find(selector);
-      if ($links.length > 0) {
-        $links.each((_i, linkEl) => {
-          const $link = $(linkEl);
-          const title = $link.text().trim();
-          const href = unwrapOutboundUrl($link.attr("href") ?? "");
-          if (title && href) {
-            citations.push({ title, link: href });
-          }
-        });
+      $aiRoot.find(selector).each((_i, linkEl) => {
+        const $link = $(linkEl);
+        const title = $link.text().trim();
+        const href = unwrapOutboundUrl($link.attr("href") ?? "");
+        if (title && href) {
+          citations.push({ title, link: href });
+        }
+      });
+      if (citations.length > 0) {
         break;
       }
     }
     if (summary && citations.length > 0) {
       aiOverview = { summary, citations };
-    }
-  }
-
-  let nextUrl: string | null = null;
-  for (const selector of GOOGLE_SERP_SELECTORS.paginationNext) {
-    const href = $(selector).first().attr("href")?.trim();
-    if (href) {
-      nextUrl = href.startsWith("/") ? `https://www.google.com${href}` : href;
-      break;
     }
   }
 
@@ -125,7 +130,7 @@ export function parseGoogleSerp(html: string): GoogleSerpOutput {
     ai_overview: aiOverview,
     pagination: {
       current_page: 1,
-      next_url: nextUrl,
+      next_url: firstOutboundUrl($.root(), GOOGLE_SERP_SELECTORS.paginationNext) || null,
     },
   };
 }
